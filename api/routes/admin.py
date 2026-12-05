@@ -867,13 +867,27 @@ async def cron_validate(request: Request):
         except Exception as exc:
             logger.warning("Cron storage cleanup failed: %s", exc)
 
+    # Proxy fleet health: optional live probe + Discord/Slack when healthy count is low.
+    proxy_health = await _cron_check_proxy_health(
+        probe=request.query_params.get("proxies") in ("1", "true", "True"),
+    )
+
+    overall_status = "healthy"
+    if accounts_invalidated or (
+        proxy_health.get("total", 0) > 0
+        and proxy_health.get("healthy", 0) < proxy_health.get("alert_min", 0)
+    ):
+        overall_status = "degraded"
+
     if redis_client:
         try:
             redis_client.hset("terabridge:status", values={
                 "last_checked":      str(int(time.time())),
                 "checked_count":     str(accounts_checked),
                 "invalidated_count": str(len(accounts_invalidated)),
-                "status":            "healthy" if not accounts_invalidated else "degraded",
+                "proxy_healthy":     str(proxy_health.get("healthy", 0)),
+                "proxy_total":       str(proxy_health.get("total", 0)),
+                "status":            overall_status,
             })
         except Exception as exc:
             logger.warning("Failed to write cron status to Redis: %s", exc)
@@ -883,10 +897,80 @@ async def cron_validate(request: Request):
         "checked_count":        accounts_checked,
         "invalidated_count":    len(accounts_invalidated),
         "invalidated_accounts": [a[0] for a in accounts_invalidated],
+        "proxy_health":         proxy_health,
     }
     if cleanup_result:
         res_data["cleanup"] = cleanup_result
     return res_data
+
+
+async def _cron_check_proxy_health(*, probe: bool = False) -> dict:
+    """Summarize proxy pool health; alert when healthy count drops below threshold."""
+    from api.config import PROXY_HEALTH_ALERT_MIN
+    from api.proxy_manager import proxy_manager
+
+    alert_min = max(0, int(PROXY_HEALTH_ALERT_MIN))
+    result = {
+        "total": proxy_manager.get_total_count(),
+        "healthy": proxy_manager.get_healthy_count(),
+        "alert_min": alert_min,
+        "alerted": False,
+        "probed": False,
+    }
+
+    if probe and result["total"] > 0:
+        # Reuse the admin probe logic lightly: mark failures so dead hops drop out.
+        proxies = proxy_manager.get_proxy_urls()
+
+        async def _probe(raw_url: str):
+            try:
+                async with httpx.AsyncClient(timeout=8.0, proxy=raw_url) as client:
+                    r = await client.get("https://dm.1024terabox.com/main", follow_redirects=True)
+                    if r.status_code == 200:
+                        proxy_manager.mark_success(raw_url)
+                        return True
+                    if r.status_code in (402, 407):
+                        proxy_manager.mark_failure(
+                            raw_url, reason=f"HTTP {r.status_code} proxy auth failure"
+                        )
+                        return False
+                    return True
+            except Exception as exc:
+                proxy_manager.mark_failure(
+                    raw_url, reason=f"Cron probe error: {str(exc)[:60]}"
+                )
+                return False
+
+        probe_results = await asyncio.gather(*[_probe(p) for p in proxies])
+        result["probed"] = True
+        result["probe_ok"] = sum(1 for ok in probe_results if ok)
+        result["healthy"] = proxy_manager.get_healthy_count()
+
+    if result["total"] > 0 and result["healthy"] < alert_min:
+        should_alert = True
+        # Rate-limit repeat alerts via Redis (once per 15 minutes).
+        if redis_client:
+            try:
+                claimed = redis_client.set(
+                    "terabridge:proxy_health_alert",
+                    str(int(time.time())),
+                    nx=True,
+                    ex=900,
+                )
+                # Redis/Upstash return True/OK when set; None/False when key exists.
+                should_alert = bool(claimed)
+            except Exception:
+                should_alert = True
+        if should_alert:
+            result["alerted"] = True
+            await send_webhook_alert(
+                f"⚠️ **Proxy fleet degraded**\n"
+                f"Healthy: `{result['healthy']}` / `{result['total']}` "
+                f"(alert threshold: `{alert_min}`)\n"
+                f"Dead/slow proxies will stay in cooldown until they recover."
+            )
+
+    return result
 
 
 # ─── Cloudvids File & Storage Management Endpoints ────────────────────
