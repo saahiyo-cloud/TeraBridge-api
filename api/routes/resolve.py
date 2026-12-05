@@ -352,7 +352,16 @@ def format_resolved_response(request: Request | None, res: dict, link: str) -> t
         proxy_stream = None
         if f.get("stream_ready") and original_fs_id and surl and request:
             signed = make_signed_params(request, surl, original_fs_id, "manifest", kind="manifest")
-            proxy_stream = f"{base}/api/stream/manifest?surl={surl}&fs_id={original_fs_id}&{signed}"
+            # Include url= so stream handlers share the same resolve-cache key as /api/resolve.
+            proxy_stream = (
+                f"{base}/api/stream/manifest?surl={surl}&fs_id={original_fs_id}"
+                f"{link_param}&{signed}"
+            )
+            try:
+                from api.routes.stream import remember_stream_file
+                remember_stream_file(surl, f)
+            except Exception:
+                pass
 
         response_data["files"].append({
             "filename":        f.get("filename"),
@@ -442,9 +451,16 @@ async def _wait_for_resolution(key: str, check_cache_fn, timeout: float = 30):
 # ─── Background quality pre-warmer ───────────────────────────────────
 
 async def _prewarm_quality_cache(link: str, res: dict):
-    import downloader as dl
-
+    """Probe qualities with proxy failover and seed surl/fs_id manifest cache."""
     try:
+        from api.config import MANIFEST_CACHE_TTL_SECONDS
+        from api.routes.stream import (
+            _probe_qualities,
+            _put_manifest_cache,
+            remember_stream_file,
+        )
+
+        surl = res.get("surl") or parse_surl(link)
         for file_index, f in enumerate(res.get("files", [])):
             filename = f.get("filename", "")
             if not (filename and filename.lower().endswith(VIDEO_EXTS)):
@@ -452,45 +468,29 @@ async def _prewarm_quality_cache(link: str, res: dict):
             if cache.get(link, f"qualities:{file_index}", False):
                 continue
 
-            my_file_path = dl.ROOT_PATH.rstrip("/") + "/" + filename
-            encoded_path = urllib.parse.quote(my_file_path)
+            remember_stream_file(surl, f)
+            ready = await _probe_qualities(f, early_return=False)
+            if not ready:
+                continue
 
-            qualities_to_check = {
-                "1080p": "M3U8_AUTO_1080",
-                "720p":  "M3U8_AUTO_720",
-                "480p":  "M3U8_AUTO_480",
-                "360p":  "M3U8_AUTO_360",
-            }
-
-            async def _check(qname: str, qtype: str, _f=f):
-                url = (
-                    f"{dl.BASE_API}/api/streaming?{dl.qp()}&path={encoded_path}"
-                    f"&type={qtype}&bdstoken={dl.BDSTOKEN}"
-                )
+            import json
+            key = cache.make_key(link, f"qualities:{file_index}", False)
+            ttl = MANIFEST_CACHE_TTL_SECONDS
+            if redis_client:
                 try:
-                    sr = await dl.get_session().get(url, timeout=15.0)
-                    if sr.status_code == 200 and "#EXTM3U" in sr.text:
-                        return qname, {"fs_id": _f.get("original_fs_id") or _f.get("fs_id")}
+                    redis_client.set(f"cache:response:{key}", json.dumps(ready), ex=ttl)
                 except Exception as exc:
-                    logger.error("[PreWarm] Quality %s check failed: %s", qname, exc)
-                return qname, None
+                    logger.warning("[PreWarm] Redis save error: %s", exc)
+            else:
+                cache.put(link, f"qualities:{file_index}", False, ready)
 
-            results = await asyncio.gather(
-                *[_check(qn, qt) for qn, qt in qualities_to_check.items()]
+            fs_id = str(f.get("original_fs_id") or f.get("fs_id") or "")
+            _put_manifest_cache(surl, fs_id, "master", ready, ttl)
+            logger.info(
+                "[PreWarm] Cached qualities for file %d: %s",
+                file_index,
+                list(ready.keys()),
             )
-            ready = {qn: data for qn, data in results if data}
-
-            if ready:
-                import json
-                key = cache.make_key(link, f"qualities:{file_index}", False)
-                if redis_client:
-                    try:
-                        redis_client.set(f"cache:response:{key}", json.dumps(ready), ex=86400)
-                    except Exception as exc:
-                        logger.warning("[PreWarm] Redis save error: %s", exc)
-                else:
-                    cache.put(link, f"qualities:{file_index}", False, ready)
-                logger.info("[PreWarm] Cached qualities for file %d: %s", file_index, list(ready.keys()))
     except Exception as exc:
         logger.error("[PreWarm] Background quality pre-warm failed: %s", exc)
 

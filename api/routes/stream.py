@@ -142,18 +142,36 @@ async def stream_manifest(request: Request):
                     ready_qualities = cache.get(link, f"qualities:{file_index}", False)
 
             if not ready_qualities:
-                res = await resolve_link_with_retry(
-                    link, action="s", wait_for_transcoding=wait_for_transcoding
+                matching_file, resolve_source = _lookup_matching_file(
+                    link, surl, fs_id, file_index, wait_for_transcoding
                 )
-                if res.get("errno") != 0:
-                    return JSONResponse(
-                        {"status": "error", "message": res.get("error", "Resolution error.")},
-                        status_code=400,
-                    )
-                cache.put(link, "s", wait_for_transcoding, res)
+                is_transcoding = False
 
-                files = res.get("files", [])
-                matching_file = _pick_file(files, fs_id, file_index)
+                if not matching_file:
+                    # Cold path: full resolve only when slim/resolve cache miss.
+                    res = await resolve_link_with_retry(
+                        link, action="s", wait_for_transcoding=wait_for_transcoding
+                    )
+                    if res.get("errno") != 0:
+                        return JSONResponse(
+                            {"status": "error", "message": res.get("error", "Resolution error.")},
+                            status_code=400,
+                        )
+                    cache.put(link, "raw:s", wait_for_transcoding, res)
+                    resolve_source = "upstream"
+                    files = res.get("files", [])
+                    matching_file = _pick_file(files, fs_id, file_index)
+                    is_transcoding = any(
+                        f.get("error") == "transcoding_in_progress" for f in files
+                    )
+                    if is_transcoding and not any(f.get("stream_ready") for f in files):
+                        return JSONResponse(
+                            {
+                                "status": "transcoding",
+                                "message": "HLS manifest is currently transcoding. Try again shortly.",
+                            },
+                            status_code=202,
+                        )
 
                 if not matching_file:
                     return JSONResponse(
@@ -168,17 +186,34 @@ async def stream_manifest(request: Request):
                         status_code=400,
                     )
 
-                is_transcoding = any(f.get("error") == "transcoding_in_progress" for f in files)
-                if is_transcoding and not any(f.get("stream_ready") for f in files):
-                    return JSONResponse(
-                        {
-                            "status": "transcoding",
-                            "message": "HLS manifest is currently transcoding. Try again shortly.",
-                        },
-                        status_code=202,
-                    )
+                remember_stream_file(surl, matching_file)
+                logger.info(
+                    "[Manifest] Building master via %s (surl=%s fs_id=%s)",
+                    resolve_source,
+                    surl,
+                    cache_id,
+                )
 
-                ready_qualities = await _probe_qualities(matching_file)
+                ttl = 120 if is_transcoding else MANIFEST_CACHE_TTL_SECONDS
+                resolved_fs = str(
+                    matching_file.get("original_fs_id")
+                    or matching_file.get("fs_id")
+                    or cache_id
+                )
+
+                def _persist_qualities(ready: dict):
+                    if not ready:
+                        return
+                    _save_qualities_to_cache(link, file_index, ready, ttl)
+                    _put_manifest_cache(surl, resolved_fs, "master", ready, ttl)
+                    if cache_id != resolved_fs:
+                        _put_manifest_cache(surl, cache_id, "master", ready, ttl)
+
+                ready_qualities = await _probe_qualities(
+                    matching_file,
+                    early_return=True,
+                    on_complete=_persist_qualities,
+                )
 
                 if not ready_qualities:
                     return JSONResponse(
@@ -186,16 +221,7 @@ async def stream_manifest(request: Request):
                         status_code=404,
                     )
 
-                resolved_fs = str(
-                    matching_file.get("original_fs_id")
-                    or matching_file.get("fs_id")
-                    or cache_id
-                )
-                ttl = 120 if is_transcoding else MANIFEST_CACHE_TTL_SECONDS
-                _save_qualities_to_cache(link, file_index, ready_qualities, ttl)
-                _put_manifest_cache(surl, resolved_fs, "master", ready_qualities, ttl)
-                if cache_id != resolved_fs:
-                    _put_manifest_cache(surl, cache_id, "master", ready_qualities, ttl)
+                _persist_qualities(ready_qualities)
 
             return _build_master_playlist(request, surl, ready_qualities, link=link)
 
@@ -213,23 +239,29 @@ async def stream_manifest(request: Request):
             if isinstance(cached_m3u8, str) and cached_m3u8.startswith("#EXTM3U"):
                 return _rewrite_m3u8(request, cached_m3u8)
 
-        # Try cache first for instant sub-playlist serving without network hops
-        res = cache.get(link, "s", wait_for_transcoding) or cache.get(link, "both", wait_for_transcoding)
-        if not res or res.get("errno") != 0:
-            res = await resolve_link_with_retry(
-                link, action="s", wait_for_transcoding=wait_for_transcoding, quality=qtype
-            )
-            if res.get("errno") != 0:
-                return JSONResponse(
-                    {"status": "error", "message": res.get("error", "Resolution error.")},
-                    status_code=400,
+        matching_file, _src = _lookup_matching_file(
+            link, surl, fs_id, file_index, wait_for_transcoding
+        )
+        if not matching_file:
+            res = cache.get(link, "raw:s", wait_for_transcoding) or cache.get(
+                link, "s", wait_for_transcoding
+            ) or cache.get(link, "both", wait_for_transcoding)
+            if not res or (isinstance(res.get("errno"), int) and res.get("errno") != 0):
+                res = await resolve_link_with_retry(
+                    link, action="s", wait_for_transcoding=wait_for_transcoding, quality=qtype
                 )
-            cache.put(link, "s", wait_for_transcoding, res)
+                if res.get("errno") != 0:
+                    return JSONResponse(
+                        {"status": "error", "message": res.get("error", "Resolution error.")},
+                        status_code=400,
+                    )
+                cache.put(link, "raw:s", wait_for_transcoding, res)
+            matching_file = _pick_file(res.get("files", []), fs_id, file_index)
 
-        files = res.get("files", [])
-        matching_file = _pick_file(files, fs_id, file_index)
         if not matching_file:
             return JSONResponse({"status": "error", "message": "File not found."}, status_code=404)
+
+        remember_stream_file(surl, matching_file)
 
         if matching_file.get("stream_m3u8"):
             m3u8_text = matching_file["stream_m3u8"]
@@ -336,6 +368,9 @@ async def stream_segment(request: Request):
 
 # ─── Helpers ─────────────────────────────────────────────────────────
 
+_QUALITY_RANK = {"1080p": 0, "720p": 1, "480p": 2, "360p": 3}
+
+
 def _pick_file(files: list, fs_id: str, file_index: int) -> dict | None:
     if fs_id:
         for f in files:
@@ -344,6 +379,109 @@ def _pick_file(files: list, fs_id: str, file_index: int) -> dict | None:
     if files and 0 <= file_index < len(files):
         return files[file_index]
     return None
+
+
+def _file_meta_key(surl: str, fs_id: str) -> str:
+    return f"cache:stream_file:{surl or '_'}|{fs_id or '_'}"
+
+
+def remember_stream_file(surl: str, file_info: dict | None, ttl: int | None = None) -> None:
+    """Persist slim filename/fs_id metadata so signed manifests can skip re-resolve."""
+    if not file_info:
+        return
+    filename = file_info.get("filename") or ""
+    if not filename:
+        return
+    fs_id = str(
+        file_info.get("original_fs_id")
+        or file_info.get("fs_id")
+        or ""
+    )
+    if not surl and not fs_id:
+        return
+    meta = {
+        "filename": filename,
+        "fs_id": file_info.get("fs_id"),
+        "original_fs_id": file_info.get("original_fs_id") or file_info.get("fs_id"),
+        "stream_ready": bool(file_info.get("stream_ready", True)),
+    }
+    key = _file_meta_key(surl, fs_id)
+    ttl = int(ttl or MANIFEST_CACHE_TTL_SECONDS)
+    _manifest_l1[key] = (time.time(), meta)
+    if redis_client:
+        try:
+            redis_client.set(key, json.dumps(meta), ex=ttl)
+        except Exception as exc:
+            logger.warning("[Manifest] stream_file cache put error: %s", exc)
+    # Also index by bare fs_id when surl present (signed URLs always have both).
+    if surl and fs_id:
+        alt = _file_meta_key("", fs_id)
+        _manifest_l1[alt] = (time.time(), meta)
+        if redis_client:
+            try:
+                redis_client.set(alt, json.dumps(meta), ex=ttl)
+            except Exception:
+                pass
+
+
+def get_stream_file_meta(surl: str, fs_id: str) -> dict | None:
+    if not surl and not fs_id:
+        return None
+    now = time.time()
+    for key in (_file_meta_key(surl, fs_id), _file_meta_key("", fs_id)):
+        cached = _manifest_l1.get(key)
+        if cached and (now - cached[0]) < MANIFEST_CACHE_TTL_SECONDS:
+            val = cached[1]
+            if isinstance(val, dict) and val.get("filename"):
+                return val
+        if redis_client:
+            try:
+                raw = redis_client.get(key)
+                if raw:
+                    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                    val = json.loads(text)
+                    if isinstance(val, dict) and val.get("filename"):
+                        _manifest_l1[key] = (now, val)
+                        return val
+            except Exception as exc:
+                logger.warning("[Manifest] stream_file cache get error: %s", exc)
+    return None
+
+
+def _lookup_matching_file(
+    link: str,
+    surl: str,
+    fs_id: str,
+    file_index: int,
+    wait_for_transcoding: bool,
+) -> tuple[dict | None, str]:
+    """Return (file_meta, source) without hitting Terabox when possible."""
+    meta = get_stream_file_meta(surl, fs_id)
+    if meta and meta.get("filename"):
+        return meta, "stream_file"
+
+    for action in ("raw:s", "s", "raw:both", "both"):
+        for wait in (wait_for_transcoding, False, True):
+            res = cache.get(link, action, wait)
+            if not res:
+                continue
+            if isinstance(res.get("errno"), int) and res.get("errno") != 0:
+                continue
+            files = res.get("files") or []
+            picked = _pick_file(files, fs_id, file_index)
+            if not picked or not picked.get("filename"):
+                continue
+            normalized = {
+                "filename": picked.get("filename"),
+                "fs_id": picked.get("fs_id"),
+                "original_fs_id": picked.get("original_fs_id") or picked.get("fs_id") or fs_id,
+                "stream_ready": picked.get("stream_ready", True),
+                "stream_m3u8": picked.get("stream_m3u8"),
+                "error": picked.get("error"),
+            }
+            remember_stream_file(surl, normalized)
+            return normalized, f"resolve_cache:{action}"
+    return None, "miss"
 
 
 def _manifest_cache_key(surl: str, fs_id: str, kind: str) -> str:
@@ -396,19 +534,25 @@ def _put_manifest_cache(surl: str, fs_id: str, kind: str, value, ttl: int | None
             logger.warning("[Manifest] Redis put error: %s", exc)
 
 
-async def _proxy_get_with_failover(url: str, *, timeout: float | None = None) -> httpx.Response:
+async def _proxy_get_with_failover(
+    url: str,
+    *,
+    timeout: float | None = None,
+    max_attempts: int | None = None,
+) -> httpx.Response:
     """GET via proxy pool; rotate quickly on timeout/transport errors."""
     import downloader as dl
     from api.proxy_manager import proxy_manager
 
     attempt_timeout = max(3.0, float(timeout or PROXY_ATTEMPT_TIMEOUT_SECONDS))
-    max_attempts = max(
+    default_attempts = max(
         1,
         min(
             PROXY_MAX_RESOLVE_RETRIES,
             proxy_manager.get_healthy_count() or PROXY_MAX_RESOLVE_RETRIES,
         ),
     )
+    max_attempts = max(1, int(max_attempts or default_attempts))
     last_exc: Exception | None = None
 
     for attempt in range(max_attempts):
@@ -447,14 +591,26 @@ async def _proxy_get_with_failover(url: str, *, timeout: float | None = None) ->
     raise RuntimeError("Stream fetch failed with no proxy attempts")
 
 
-async def _probe_qualities(matching_file: dict) -> dict:
-    """Hit the Terabox streaming API for each quality tier and return ready ones."""
+async def _probe_qualities(
+    matching_file: dict,
+    *,
+    early_return: bool = True,
+    on_complete=None,
+) -> dict:
+    """Probe quality tiers. Optionally return as soon as the first tier is ready.
+
+    Remaining probes keep running in the background; ``on_complete(ready)`` is
+    called with the full set when they finish (and immediately with the partial
+    set when early_return fires).
+    """
     import downloader as dl
 
     filename = matching_file.get("filename", "")
     my_file_path = dl.ROOT_PATH.rstrip("/") + "/" + filename
     encoded_path = urllib.parse.quote(my_file_path)
-    probe_timeout = max(3.0, min(8.0, float(PROXY_ATTEMPT_TIMEOUT_SECONDS)))
+    # Cap probe hops so parallel quality checks don't stampede the pool.
+    probe_timeout = max(3.0, min(6.0, float(PROXY_ATTEMPT_TIMEOUT_SECONDS)))
+    fs_ref = matching_file.get("original_fs_id") or matching_file.get("fs_id")
 
     async def _check(qname: str, qtype: str):
         url = (
@@ -462,15 +618,67 @@ async def _probe_qualities(matching_file: dict) -> dict:
             f"&bdstoken={dl.BDSTOKEN}&isplayer=1&check_blue=1&clienttype=1&resolution={qname}"
         )
         try:
-            sr = await _proxy_get_with_failover(url, timeout=probe_timeout)
+            sr = await _proxy_get_with_failover(url, timeout=probe_timeout, max_attempts=2)
             if sr.status_code == 200 and "#EXTM3U" in sr.text:
-                return qname, {"fs_id": matching_file.get("original_fs_id") or matching_file.get("fs_id")}
+                return qname, {"fs_id": fs_ref}
         except Exception as exc:
             logger.error("[Manifest] Quality %s probe failed: %s", qname, exc)
         return qname, None
 
-    results = await asyncio.gather(*[_check(qn, qt) for qn, qt in QUALITIES_MAP.items()])
-    return {qn: data for qn, data in results if data}
+    tasks = {
+        asyncio.create_task(_check(qn, qt), name=f"probe-{qn}"): qn
+        for qn, qt in QUALITIES_MAP.items()
+    }
+    pending: set[asyncio.Task] = set(tasks)
+    ready: dict = {}
+
+    async def _drain(remaining: set[asyncio.Task], acc: dict):
+        if remaining:
+            done, _ = await asyncio.wait(remaining)
+            for t in done:
+                try:
+                    qn, data = t.result()
+                except Exception as exc:
+                    logger.error("[Manifest] Quality probe task crashed: %s", exc)
+                    continue
+                if data:
+                    acc[qn] = data
+        if on_complete:
+            try:
+                on_complete(acc)
+            except Exception as exc:
+                logger.warning("[Manifest] on_complete error: %s", exc)
+
+    while pending:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        newly = []
+        for t in done:
+            try:
+                qn, data = t.result()
+            except Exception as exc:
+                logger.error("[Manifest] Quality probe task crashed: %s", exc)
+                continue
+            if data:
+                newly.append((qn, data))
+                ready[qn] = data
+        if early_return and newly:
+            newly.sort(key=lambda item: _QUALITY_RANK.get(item[0], 99))
+            logger.info(
+                "[Manifest] Early master with qualities=%s (background=%d)",
+                [q for q, _ in newly],
+                len(pending),
+            )
+            snapshot = dict(ready)
+            if pending:
+                asyncio.create_task(_drain(pending, snapshot))
+            elif on_complete:
+                try:
+                    on_complete(snapshot)
+                except Exception:
+                    pass
+            return snapshot
+
+    return ready
 
 
 def _save_qualities_to_cache(link: str, file_index: int, ready: dict, ttl: int):
