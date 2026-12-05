@@ -91,12 +91,13 @@ async def send_webhook_alert(message: str):
 async def stats(request: Request):
     ip = client_ip(request)
 
-    # 1. IP rate limiting (evaluated before auth to prevent brute force)
-    if not await rate_limiter.is_allowed_async(ip):
+    # 1. Rate limit (master API key uses a separate higher bucket)
+    allowed, limit, bucket = await rate_limiter.allow_request_async(request, ip)
+    if not allowed:
         return JSONResponse(
             {"status": "error", "message": "Rate limit exceeded. Try again shortly."},
             status_code=429,
-            headers=rate_limiter.get_headers(ip, is_blocked=True),
+            headers=rate_limiter.get_headers(bucket, max_override=limit, is_blocked=True),
         )
 
     # 2. Check auth failure lockout

@@ -23,6 +23,8 @@ from typing import Any
 from api.config import (
     AUTH_LOCKOUT_SECONDS,
     AUTH_RATE_LIMIT_RPM,
+    RATE_LIMIT_AUTHED_MEDIA_RPM,
+    RATE_LIMIT_AUTHED_RPM,
     RATE_LIMIT_MEDIA_RPM,
     RATE_LIMIT_RPM,
     RATE_LIMIT_WINDOW,
@@ -30,6 +32,22 @@ from api.config import (
 from api.redis_client import redis_client
 
 logger = logging.getLogger("terabridge.rate_limiter")
+
+# Dedicated Redis/in-memory bucket for master API-key traffic (not tied to client IP).
+_MASTER_BUCKET = "apikey:master"
+
+
+def _pipeline_exec_sync(pipeline):
+    """redis-py uses execute(); Upstash REST client historically used exec()."""
+    if hasattr(pipeline, "execute"):
+        return pipeline.execute()
+    return pipeline.exec()
+
+
+async def _pipeline_exec_async(pipeline):
+    if hasattr(pipeline, "execute"):
+        return await pipeline.execute()
+    return await pipeline.exec()
 
 
 class RateLimiter:
@@ -117,7 +135,7 @@ class RateLimiter:
                 pipe = async_redis_client.pipeline()
                 pipe.zremrangebyscore(key, 0, now - self._window)
                 pipe.zcard(key)
-                res = await pipe.exec()
+                res = await _pipeline_exec_async(pipe)
                 count = int(res[1])
 
                 if count >= limit:
@@ -132,7 +150,7 @@ class RateLimiter:
                 pipe2 = async_redis_client.pipeline()
                 pipe2.zadd(key, {member_id: now})
                 pipe2.expire(key, self._window)
-                await pipe2.exec()
+                await _pipeline_exec_async(pipe2)
                 return True
             except Exception as exc:
                 logger.warning("Async Redis rate limit check error: %s", exc)
@@ -153,7 +171,7 @@ class RateLimiter:
                 pipeline = self._redis.pipeline()
                 pipeline.zremrangebyscore(key, 0, now - self._window)
                 pipeline.zcard(key)
-                res = pipeline.exec()
+                res = _pipeline_exec_sync(pipeline)
                 count = int(res[1])
 
                 if count >= limit:
@@ -167,7 +185,7 @@ class RateLimiter:
                 pipeline2 = self._redis.pipeline()
                 pipeline2.zadd(key, {member_id: now})
                 pipeline2.expire(key, self._window)
-                pipeline2.exec()
+                _pipeline_exec_sync(pipeline2)
                 return True
             except Exception as exc:
                 logger.warning("Redis rate limit check error: %s", exc)
@@ -189,14 +207,46 @@ class RateLimiter:
 
     # ── Media Admission check (HLS Segments, Downloads, Thumbnails) ───
 
-    async def is_media_allowed_async(self, ip: str) -> bool:
+    def bucket_for_request(self, request, ip: str) -> tuple[str, int]:
+        """
+        Choose rate-limit bucket + RPM for this request.
+
+        Master API-key traffic uses a dedicated high-limit bucket so admin/CLI
+        bursts do not compete with the public per-IP quota.
+        """
+        from api.auth import has_master_api_key
+
+        if has_master_api_key(request):
+            return _MASTER_BUCKET, RATE_LIMIT_AUTHED_RPM
+        return ip, self._max
+
+    def media_bucket_for_request(self, request, ip: str) -> tuple[str, int]:
+        from api.auth import has_master_api_key
+
+        if has_master_api_key(request):
+            return f"media:{_MASTER_BUCKET}", RATE_LIMIT_AUTHED_MEDIA_RPM
+        return ip, self._media_max
+
+    async def allow_request_async(self, request, ip: str) -> tuple[bool, int, str]:
+        """Admit a general API request. Returns (allowed, limit_used, bucket)."""
+        bucket, limit = self.bucket_for_request(request, ip)
+        ok = await self.is_allowed_async(bucket, max_override=limit)
+        return ok, limit, bucket
+
+    async def allow_media_async(self, request, ip: str) -> tuple[bool, int, str]:
+        """Admit a media/segment request. Returns (allowed, limit_used, bucket)."""
+        bucket, limit = self.media_bucket_for_request(request, ip)
+        ok = await self.is_media_allowed_async(bucket, max_override=limit)
+        return ok, limit, bucket
+
+    async def is_media_allowed_async(self, ip: str, max_override: int | None = None) -> bool:
         """
         Async rate-limit check for high-frequency media streaming segments and downloads.
-        Allows up to RATE_LIMIT_MEDIA_RPM per IP.
+        Allows up to RATE_LIMIT_MEDIA_RPM per IP (or max_override).
         """
         from api.redis_client import async_redis_client
 
-        limit = self._media_max
+        limit = max_override if max_override is not None else self._media_max
         if async_redis_client:
             try:
                 now = time.time()
@@ -204,7 +254,7 @@ class RateLimiter:
                 pipe = async_redis_client.pipeline()
                 pipe.zremrangebyscore(key, 0, now - self._window)
                 pipe.zcard(key)
-                res = await pipe.exec()
+                res = await _pipeline_exec_async(pipe)
                 count = int(res[1])
 
                 if count >= limit:
@@ -214,12 +264,13 @@ class RateLimiter:
                 pipe2 = async_redis_client.pipeline()
                 pipe2.zadd(key, {member_id: now})
                 pipe2.expire(key, self._window)
-                await pipe2.exec()
+                await _pipeline_exec_async(pipe2)
                 return True
             except Exception as exc:
                 logger.warning("Async Redis media rate limit error: %s", exc)
 
         now = time.time()
+        # Media path still falls back to in-memory when Redis errors; partition if needed.
         effective_max = (
             max(1, limit // self._worker_count) if self._worker_count > 1 else limit
         )
@@ -332,7 +383,7 @@ class RateLimiter:
                 pipeline = self._redis.pipeline()
                 pipeline.zremrangebyscore(key, 0, now - self._window)
                 pipeline.zcard(key)
-                res = pipeline.exec()
+                res = _pipeline_exec_sync(pipeline)
                 count = int(res[1])
                 return max(0, limit - count)
             except Exception as exc:
@@ -393,12 +444,14 @@ class RateLimiter:
                 except Exception:
                     active_clients = "unknown"
                 return {
-                    "provider": "upstash-redis",
+                    "provider": "redis",
                     "max_rpm": self._max,
+                    "authed_max_rpm": RATE_LIMIT_AUTHED_RPM,
                     "window_seconds": self._window,
                     "auth_max_failures": self._auth_max,
                     "auth_lockout_seconds": self._auth_lockout,
                     "media_max_rpm": self._media_max,
+                    "authed_media_max_rpm": RATE_LIMIT_AUTHED_MEDIA_RPM,
                     "active_clients": active_clients,
                     "total_blocked": blocked,
                 }

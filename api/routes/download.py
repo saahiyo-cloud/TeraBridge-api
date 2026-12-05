@@ -107,12 +107,13 @@ def parse_byte_range(range_header: str | None, file_size: int | None) -> tuple[i
 async def download_file_route(request: Request):
     ip = client_ip(request)
 
-    # 1. Rate limiting check (evaluated before auth to prevent brute force)
-    if not await rate_limiter.is_allowed_async(ip):
+    # 1. Rate limit (master API key uses a separate higher bucket)
+    allowed, limit, bucket = await rate_limiter.allow_request_async(request, ip)
+    if not allowed:
         return JSONResponse(
             {"status": "error", "message": "Rate limit exceeded. Try again shortly."},
             status_code=429,
-            headers=rate_limiter.get_headers(ip, is_blocked=True),
+            headers=rate_limiter.get_headers(bucket, max_override=limit, is_blocked=True),
         )
 
     # 2. Check auth failure lockout
@@ -318,12 +319,13 @@ async def download_file_route(request: Request):
 async def stream_thumbnail(request: Request):
     ip = client_ip(request)
 
-    # 1. Media rate limit check (evaluated before auth to prevent brute force)
-    if not await rate_limiter.is_media_allowed_async(ip):
+    # 1. Media rate limit (master key gets a higher dedicated bucket)
+    allowed, limit, bucket = await rate_limiter.allow_media_async(request, ip)
+    if not allowed:
         return JSONResponse(
             {"status": "error", "message": "Rate limit exceeded for thumbnail requests. Please slow down."},
             status_code=429,
-            headers=rate_limiter.get_headers(ip, max_override=rate_limiter._media_max, is_blocked=True),
+            headers=rate_limiter.get_headers(bucket, max_override=limit, is_blocked=True),
         )
 
     # 2. Check auth failure lockout

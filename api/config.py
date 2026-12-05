@@ -68,9 +68,12 @@ CACHE_DASHBOARD_TTL   = _get_int("CACHE_DASHBOARD_TTL", 60)
 # ─── Rate limiting ────────────────────────────────────────────────────
 RATE_LIMIT_RPM        = _get_int("RATE_LIMIT_RPM", 30)
 RATE_LIMIT_WINDOW     = _get_int("RATE_LIMIT_WINDOW", 60)  # seconds
+# Master API-key traffic uses a separate, higher bucket (not the public IP one).
+RATE_LIMIT_AUTHED_RPM = _get_int("RATE_LIMIT_AUTHED_RPM", 300)
 AUTH_RATE_LIMIT_RPM   = _get_int("AUTH_RATE_LIMIT_RPM", 10)  # max failed auth attempts before lockout
 AUTH_LOCKOUT_SECONDS  = _get_int("AUTH_LOCKOUT_SECONDS", 60)  # lockout duration for failed auth
 RATE_LIMIT_MEDIA_RPM  = _get_int("RATE_LIMIT_MEDIA_RPM", 180)  # allowance for stream segments / thumbnails
+RATE_LIMIT_AUTHED_MEDIA_RPM = _get_int("RATE_LIMIT_AUTHED_MEDIA_RPM", 2000)
 
 # ─── Request limits & Timeouts ───────────────────────────────────────
 MAX_REQUEST_BODY_SIZE_BYTES = _get_int("MAX_REQUEST_BODY_SIZE_BYTES", 5 * 1024 * 1024)  # 5 MB

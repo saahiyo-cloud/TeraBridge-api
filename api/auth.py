@@ -162,18 +162,21 @@ async def check_auth(request: Request) -> bool:
     return False
 
 
-async def check_admin(request: Request) -> bool:
-    """Return True only for requests carrying the master API key (not Firebase JWTs)."""
+def has_master_api_key(request: Request, *, allow_cookie: bool = False) -> bool:
+    """True when the request presents the master API key (header/Bearer; cookie optional)."""
     import hmac as _hmac
 
     if not API_KEY:
         return False
-
-    client_key = _extract_api_key(request, exclude_jwt=True, allow_cookie=True)
+    client_key = _extract_api_key(request, exclude_jwt=True, allow_cookie=allow_cookie)
     if not client_key:
         return False
-
     return _hmac.compare_digest(client_key, API_KEY)
+
+
+async def check_admin(request: Request) -> bool:
+    """Return True only for requests carrying the master API key (not Firebase JWTs)."""
+    return has_master_api_key(request, allow_cookie=True)
 
 
 # ─── User-tier resolution ─────────────────────────────────────────────

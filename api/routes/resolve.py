@@ -23,8 +23,6 @@ from fastapi.responses import JSONResponse
 from api.auth import check_auth
 from api.cache import cache
 from api.config import (
-    RATE_LIMIT_RPM,
-    RATE_LIMIT_WINDOW,
     REQUEST_TIMEOUT_SECONDS,
     RESOLVE_TIMEOUT_SECONDS,
 )
@@ -553,18 +551,19 @@ async def _background_transcode_poll(link: str, action: str, cache_key: str):
 async def resolve(request: Request):
     ip = client_ip(request)
 
-    # 1. IP-level Rate Limit check (evaluated before auth to prevent brute-forcing)
-    if not await rate_limiter.is_allowed_async(ip):
+    # 1. Rate limit (master API key uses a separate higher bucket)
+    allowed, limit, bucket = await rate_limiter.allow_request_async(request, ip)
+    if not allowed:
         return JSONResponse(
             {
                 "status": "error",
                 "message": (
-                    f"Rate limit exceeded. Max {RATE_LIMIT_RPM} requests "
+                    f"Rate limit exceeded. Max {limit} requests "
                     f"per minute. Try again shortly."
                 ),
             },
             status_code=429,
-            headers=rate_limiter.get_headers(ip, is_blocked=True),
+            headers=rate_limiter.get_headers(bucket, max_override=limit, is_blocked=True),
         )
 
     # 2. Check failed auth lockout
