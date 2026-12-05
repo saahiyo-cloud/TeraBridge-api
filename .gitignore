@@ -34,3 +34,7 @@ speed_test_cookies.py
 private-plane.md
 
 .insta/.agent-session-*.tmp
+
+# Local secrets for agent (do not commit)
+.cursor/rules/credentials-vps.mdc
+

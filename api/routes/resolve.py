@@ -132,28 +132,61 @@ async def resolve_link_with_retry(
 ) -> dict:
     """Resolve a share link, rotating accounts or proxies on failures."""
     import json
+    from api.config import PROXY_ATTEMPT_TIMEOUT_SECONDS, PROXY_MAX_RESOLVE_RETRIES
     from api.proxy_manager import proxy_manager
 
-    max_retries = max(3, proxy_manager.get_healthy_count())
+    # Cap retries so one dead hop cannot burn the full request budget.
+    max_retries = min(
+        max(3, PROXY_MAX_RESOLVE_RETRIES),
+        max(3, proxy_manager.get_healthy_count() or 3),
+    )
     if redis_client:
         try:
             accounts = get_all_accounts()
             healthy_count = sum(
                 1 for d in accounts.values() if d.get("status", "healthy") == "healthy"
             )
-            max_retries = max(max_retries, healthy_count)
+            if healthy_count:
+                max_retries = min(max_retries, max(3, healthy_count))
         except Exception:
             pass
 
     res: dict = {}
+    attempt_timeout = max(5.0, float(PROXY_ATTEMPT_TIMEOUT_SECONDS))
 
     for attempt in range(max_retries):
         active_id = _current_active_account_id
-        res = await resolve_link(
-            link, action=action,
-            wait_for_transcoding=wait_for_transcoding,
-            quality=quality,
-        )
+        try:
+            res = await asyncio.wait_for(
+                resolve_link(
+                    link, action=action,
+                    wait_for_transcoding=wait_for_transcoding,
+                    quality=quality,
+                ),
+                timeout=attempt_timeout,
+            )
+        except asyncio.TimeoutError:
+            proxy_url = proxy_manager.get_current_proxy_url()
+            if proxy_url:
+                proxy_manager.mark_failure(
+                    proxy_url,
+                    reason=f"Resolve attempt timed out after {attempt_timeout:.0f}s",
+                    cooldown_seconds=45.0,
+                )
+            logger.warning(
+                "Resolve attempt %d/%d timed out after %.0fs (proxy=%s)",
+                attempt + 1,
+                max_retries,
+                attempt_timeout,
+                proxy_url,
+            )
+            res = {
+                "errno": -2,
+                "error": f"Upstream proxy timed out after {attempt_timeout:.0f}s",
+            }
+            if attempt < max_retries - 1 and proxy_manager.get_total_count() > 1:
+                continue
+            return res
 
         is_account_error = False
         is_transient_rotation = False
@@ -617,8 +650,17 @@ async def resolve(request: Request):
     if cached is not None:
         resp_headers = {"X-Cache": "HIT"}
         resp_headers.update(rate_limiter.get_headers(ip))
+        # Prefer re-formatting from the raw upstream payload so signed proxy
+        # URLs always use the current request / PUBLIC_BASE_URL host instead
+        # of whatever host was baked in when the entry was first cached.
+        raw_cached = cache.get(link, f"raw:{action}", wait_for_transcoding)
+        payload = (
+            format_resolved_response(request, raw_cached, link)[0]
+            if isinstance(raw_cached, dict)
+            else cached
+        )
         return JSONResponse(
-            cached,
+            payload,
             headers=resp_headers,
         )
 
@@ -638,8 +680,14 @@ async def resolve(request: Request):
         if cached is not None:
             resp_headers = {"X-Cache": "HIT (COLLAPSED)"}
             resp_headers.update(rate_limiter.get_headers(ip))
+            raw_cached = cache.get(link, f"raw:{action}", wait_for_transcoding)
+            payload = (
+                format_resolved_response(request, raw_cached, link)[0]
+                if isinstance(raw_cached, dict)
+                else cached
+            )
             return JSONResponse(
-                cached,
+                payload,
                 headers=resp_headers,
             )
         logger.info("[SingleFlight] Wait timed out, resolving independently: %s", link)

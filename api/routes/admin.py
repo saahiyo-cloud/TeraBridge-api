@@ -1092,6 +1092,56 @@ async def list_cloudvids(request: Request):
 _PREVIEW_SIG_SCOPE = "admin_preview"
 
 
+async def _resolve_cloudvids_path(account_id: str, fs_id: str) -> str | None:
+    """Return /cloudvids/... path for an owned file id, or None."""
+    cookies_dict, bds, _ = await _get_account_credentials(account_id if account_id != "active" else None)
+    headers = {"User-Agent": UA, "Referer": "https://dm.1024terabox.com/"}
+    encoded_dir = urllib.parse.quote("/cloudvids")
+    list_url = (
+        f"{BASE_API}/api/list?{qp()}&dir={encoded_dir}&order=time&desc=1"
+        f"&page=1&num=1000&bdstoken={bds}"
+    )
+    async with httpx.AsyncClient(headers=headers, cookies=cookies_dict, follow_redirects=True, timeout=20.0) as client:
+        listed = (await client.get(list_url)).json()
+    entry = next((e for e in (listed.get("list") or []) if str(e.get("fs_id")) == fs_id), None)
+    path = (entry or {}).get("path") or ""
+    return path if path.startswith("/cloudvids") else None
+
+
+_hls_playlist_cache: dict[str, tuple[float, str]] = {}
+_HLS_PLAYLIST_TTL = 90.0
+
+
+async def _fetch_cloudvids_hls(account_id: str, path: str, quality: str = "M3U8_AUTO_720") -> str | None:
+    """Fetch a Terabox streaming playlist for an owned /cloudvids file path."""
+    cache_key = f"{account_id}|{path}|{quality}"
+    cached = _hls_playlist_cache.get(cache_key)
+    if cached and (time.time() - cached[0]) < _HLS_PLAYLIST_TTL:
+        return cached[1]
+
+    cookies_dict, bds, _ = await _get_account_credentials(account_id if account_id != "active" else None)
+    headers = {"User-Agent": UA, "Referer": "https://dm.1024terabox.com/"}
+    qualities = [quality, "M3U8_AUTO_480", "M3U8_AUTO_360", "M3U8_AUTO_1080"]
+    # de-dupe while preserving order
+    seen = set()
+    qualities = [q for q in qualities if not (q in seen or seen.add(q))]
+    async with httpx.AsyncClient(headers=headers, cookies=cookies_dict, follow_redirects=True, timeout=45.0) as client:
+        for stype in qualities:
+            url = (
+                f"{BASE_API}/api/streaming?{qp()}"
+                f"&path={urllib.parse.quote(path)}&type={stype}&bdstoken={bds}"
+            )
+            try:
+                r = await client.get(url)
+            except Exception as exc:
+                logger.warning("cloudvids HLS probe failed (%s): %s", stype, exc)
+                continue
+            if r.status_code == 200 and "#EXTM3U" in r.text:
+                _hls_playlist_cache[cache_key] = (time.time(), r.text)
+                return r.text
+    return None
+
+
 @router.get("/api/admin/cloudvids/preview_url")
 async def cloudvids_preview_url(request: Request):
     if not await check_admin(request):
@@ -1102,14 +1152,239 @@ async def cloudvids_preview_url(request: Request):
     if not fs_id.isdigit():
         return JSONResponse({"status": "error", "message": "Missing or invalid 'fs_id'."}, status_code=400)
 
+    # Prefer segmented preview. Terabox /api/streaming returns a playlist of
+    # independent short MP4 clips (ftyp+moov+mdat), not MPEG-TS / CMAF — so
+    # hls.js cannot play it. Progressive full-file proxy stalls on multi-GB files.
+    try:
+        path = await _resolve_cloudvids_path(account_id, fs_id)
+        if path and await _fetch_cloudvids_hls(account_id, path):
+            qs = urllib.parse.urlencode({"fs_id": fs_id, "account_id": account_id, "path": path})
+            # Sign path so playlist.json can skip a second /api/list round-trip.
+            signed = make_signed_params(request, fs_id, account_id, path, kind="manifest")
+            if not signed:
+                return JSONResponse(
+                    {"status": "error", "message": "URL signing is disabled (no HMAC_SECRET/API_KEY); preview unavailable."},
+                    status_code=503,
+                )
+            return {
+                "status": "success",
+                "mode": "segmented_mp4",
+                "url": f"/api/admin/cloudvids/playlist.json?{qs}&{signed}",
+            }
+    except Exception as exc:
+        logger.warning("cloudvids HLS preview probe error: %s", exc)
+
+    qs = urllib.parse.urlencode({"fs_id": fs_id, "account_id": account_id})
     signed = make_signed_params(request, fs_id, account_id, _PREVIEW_SIG_SCOPE, kind="download")
     if not signed:
         return JSONResponse(
             {"status": "error", "message": "URL signing is disabled (no HMAC_SECRET/API_KEY); preview unavailable."},
             status_code=503,
         )
-    qs = urllib.parse.urlencode({"fs_id": fs_id, "account_id": account_id})
-    return {"status": "success", "url": f"/api/admin/cloudvids/stream?{qs}&{signed}"}
+    return {
+        "status": "success",
+        "mode": "progressive",
+        "url": f"/api/admin/cloudvids/stream?{qs}&{signed}",
+    }
+
+
+def _proxy_segment_url(request: Request, cdn_url: str) -> str:
+    signed = make_signed_params(request, cdn_url, "", "", kind="segment")
+    return (
+        f"/api/admin/cloudvids/segment.ts"
+        f"?url={urllib.parse.quote(cdn_url, safe='')}&{signed}"
+    )
+
+
+def _parse_streaming_playlist(request: Request, m3u8_text: str) -> list[dict]:
+    """Parse Terabox streaming playlist into proxied MP4 segment entries."""
+    segments: list[dict] = []
+    pending_dur: float | None = None
+    for line in m3u8_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            raw = line[len("#EXTINF:") :].split(",", 1)[0].strip()
+            try:
+                pending_dur = float(raw)
+            except ValueError:
+                pending_dur = 5.0
+        elif line.startswith("http://") or line.startswith("https://"):
+            segments.append(
+                {
+                    "url": _proxy_segment_url(request, line),
+                    "duration": float(pending_dur if pending_dur is not None else 5.0),
+                }
+            )
+            pending_dur = None
+    return segments
+
+
+def _rewrite_admin_m3u8(request: Request, m3u8_text: str) -> "Response":
+    """Rewrite CDN segment URLs through our same-origin proxy to avoid CORS."""
+    from fastapi.responses import Response
+
+    rewritten: list[str] = ["#EXTM3U", "#EXT-X-VERSION:3"]
+    for seg in _parse_streaming_playlist(request, m3u8_text):
+        rewritten.append(f"#EXTINF:{seg['duration']:.3f},")
+        rewritten.append(seg["url"])
+    rewritten.append("#EXT-X-ENDLIST")
+
+    return Response(
+        content="\n".join(rewritten),
+        media_type="application/vnd.apple.mpegurl",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+        },
+    )
+
+
+@router.api_route("/api/admin/cloudvids/segment.ts", methods=["GET", "OPTIONS"])
+async def cloudvids_segment(request: Request):
+    """Always proxy HLS segments for admin preview (never 307 to CDN)."""
+    from fastapi.responses import Response, StreamingResponse
+    from api.middleware import validate_safe_outbound_url
+    from api.signing import verify_signature
+    from api.routes.stream import _get_active_client
+
+    if request.method == "OPTIONS":
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Headers": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+            },
+        )
+
+    url = request.query_params.get("url") or ""
+    sig = request.query_params.get("sig") or ""
+    exp = request.query_params.get("exp") or ""
+
+    if not url:
+        return JSONResponse({"status": "error", "message": "Missing required parameter 'url'."}, status_code=400)
+
+    signed_ok = bool(sig and exp and verify_signature(url, "", "", sig, exp))
+    if not signed_ok and not await check_admin(request):
+        return JSONResponse({"status": "error", "message": "Unauthorized: invalid or expired segment signature."}, status_code=401)
+
+    if not validate_safe_outbound_url(url):
+        return JSONResponse({"status": "error", "message": "Forbidden: Invalid stream host destination."}, status_code=403)
+
+    client = _get_active_client()
+    try:
+        headers: dict = {"User-Agent": UA, "Referer": "https://dm.1024terabox.com/"}
+        range_header = request.headers.get("Range")
+        if range_header:
+            headers["Range"] = range_header
+
+        from downloader import COOKIES_DICT
+        req_ctx = client.stream(
+            "GET",
+            url,
+            headers=headers,
+            cookies=COOKIES_DICT,
+            timeout=httpx.Timeout(30.0, connect=5.0),
+        )
+        req = await req_ctx.__aenter__()
+
+        resp_headers: dict = {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Cache-Control": "private, max-age=60",
+        }
+        for key in ("Content-Length", "Content-Type", "Content-Range", "Accept-Ranges"):
+            if key in req.headers:
+                resp_headers[key] = req.headers[key]
+        # Owned Terabox streaming segments are short standalone MP4 clips.
+        ctype = (resp_headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if not ctype or ctype in ("application/octet-stream", "binary/octet-stream", "video/mp2t"):
+            resp_headers["Content-Type"] = "video/mp4"
+
+        async def generate():
+            try:
+                async for chunk in req.aiter_bytes(chunk_size=65536):
+                    yield chunk
+            finally:
+                await req_ctx.__aexit__(None, None, None)
+
+        return StreamingResponse(generate(), status_code=req.status_code, headers=resp_headers)
+    except Exception as exc:
+        logger.exception("Admin cloudvids segment proxy error: %s", exc)
+        return JSONResponse({"status": "error", "message": "Segment proxy streaming error."}, status_code=500)
+
+
+async def _authorized_cloudvids_playlist(request: Request) -> tuple[str, str, str] | JSONResponse:
+    """Shared auth + path resolve for manifest/playlist endpoints."""
+    from api.signing import verify_signature
+
+    fs_id = (request.query_params.get("fs_id") or "").strip()
+    account_id = request.query_params.get("account_id") or "active"
+    path_q = (request.query_params.get("path") or "").strip()
+    sig = request.query_params.get("sig") or ""
+    exp = request.query_params.get("exp") or ""
+    quality = (request.query_params.get("quality") or "M3U8_AUTO_720").strip()
+
+    if not fs_id.isdigit():
+        return JSONResponse({"status": "error", "message": "Missing or invalid 'fs_id'."}, status_code=400)
+
+    # Prefer path-bound signatures (avoids a second Terabox /api/list call).
+    signed_ok = bool(
+        sig and exp and (
+            (path_q and verify_signature(fs_id, account_id, path_q, sig, exp))
+            or verify_signature(fs_id, account_id, _PREVIEW_SIG_SCOPE, sig, exp)
+        )
+    )
+    if not signed_ok and not await check_admin(request):
+        return JSONResponse({"status": "error", "message": "Unauthorized: invalid or expired preview signature."}, status_code=401)
+
+    path = path_q if path_q.startswith("/cloudvids/") and ".." not in path_q else ""
+    if not path:
+        path = await _resolve_cloudvids_path(account_id, fs_id)
+    if not path:
+        return JSONResponse({"status": "error", "message": "File not found under /cloudvids."}, status_code=404)
+
+    m3u8 = await _fetch_cloudvids_hls(account_id, path, quality=quality)
+    if not m3u8:
+        return JSONResponse(
+            {"status": "error", "message": "Streaming playlist not ready yet. Try again in a moment."},
+            status_code=409,
+        )
+    return fs_id, account_id, m3u8
+
+
+@router.get("/api/admin/cloudvids/playlist.json")
+async def cloudvids_playlist_json(request: Request):
+    """JSON playlist of proxied short MP4 clips for admin sequential playback."""
+    result = await _authorized_cloudvids_playlist(request)
+    if isinstance(result, JSONResponse):
+        return result
+    _, _, m3u8 = result
+    segments = _parse_streaming_playlist(request, m3u8)
+    if not segments:
+        return JSONResponse({"status": "error", "message": "Empty streaming playlist."}, status_code=409)
+    total = sum(s["duration"] for s in segments)
+    return {
+        "status": "success",
+        "mode": "segmented_mp4",
+        "duration": total,
+        "segments": segments,
+    }
+
+
+@router.get("/api/admin/cloudvids/manifest.m3u8")
+async def cloudvids_manifest(request: Request):
+    """Serve a rewritten playlist (kept for debugging / alternate players)."""
+    result = await _authorized_cloudvids_playlist(request)
+    if isinstance(result, JSONResponse):
+        return result
+    _, _, m3u8 = result
+    return _rewrite_admin_m3u8(request, m3u8)
 
 
 @router.get("/api/admin/cloudvids/stream")
@@ -1134,27 +1409,75 @@ async def cloudvids_stream(request: Request):
     cookies_dict, bds, _ = await _get_account_credentials(account_id if account_id != "active" else None)
     headers = {"User-Agent": UA, "Referer": "https://dm.1024terabox.com/"}
 
+    async def _filemetas_entries(client: httpx.AsyncClient, **extra: str) -> list[dict]:
+        q = urllib.parse.urlencode({**extra, "bdstoken": bds})
+        metas_url = f"{BASE_API}/api/filemetas?{qp()}&{q}"
+        mr = await client.get(metas_url)
+        metas = mr.json()
+        if metas.get("errno") not in (0, None):
+            return []
+        raw = metas.get("list") or metas.get("info") or []
+        return raw if isinstance(raw, list) else []
+
+    async def _resolve_preview_entry(client: httpx.AsyncClient) -> dict | None:
+        # Terabox's filemetas endpoint often returns an empty info[] when fsids
+        # are JSON integers; string ids work. Keep int as a fallback.
+        for fsids_payload in (json.dumps([fs_id]), json.dumps([int(fs_id)])):
+            entries = await _filemetas_entries(
+                client,
+                fsids=fsids_payload,
+                dlink="1",
+                thumb="0",
+            )
+            entry = next((e for e in entries if str(e.get("fs_id")) == fs_id), None)
+            if entry and entry.get("dlink"):
+                return entry
+
+        # Path-based lookup: list /cloudvids, then filemetas?target=[path].
+        encoded_dir = urllib.parse.quote("/cloudvids")
+        list_url = (
+            f"{BASE_API}/api/list?{qp()}&dir={encoded_dir}&order=time&desc=1"
+            f"&page=1&num=1000&bdstoken={bds}"
+        )
+        listed = (await client.get(list_url)).json()
+        listed_entry = next(
+            (e for e in (listed.get("list") or []) if str(e.get("fs_id")) == fs_id),
+            None,
+        )
+        if not listed_entry:
+            return None
+        path = listed_entry.get("path") or ""
+        if not path.startswith("/cloudvids"):
+            return None
+        entries = await _filemetas_entries(
+            client,
+            target=json.dumps([path]),
+            dlink="1",
+            thumb="0",
+        )
+        entry = next((e for e in entries if str(e.get("fs_id")) == fs_id), None)
+        if entry and entry.get("dlink"):
+            if not entry.get("path"):
+                entry["path"] = path
+            if not entry.get("server_filename"):
+                entry["server_filename"] = listed_entry.get("server_filename")
+            return entry
+        return None
+
     try:
         async with httpx.AsyncClient(headers=headers, cookies=cookies_dict, follow_redirects=True, timeout=20.0) as meta_client:
-            encoded_fsids = urllib.parse.quote(json.dumps([int(fs_id)]))
-            metas_url = f"{BASE_API}/api/filemetas?{qp()}&fsids={encoded_fsids}&dlink=1&thumb=0&bdstoken={bds}"
-            mr = await meta_client.get(metas_url)
-            metas = mr.json()
+            entry = await _resolve_preview_entry(meta_client)
     except Exception as exc:
         return JSONResponse({"status": "error", "message": f"File lookup failed: {exc}"}, status_code=502)
 
-    if metas.get("errno") != 0:
-        return JSONResponse(
-            {"status": "error", "message": metas.get("errmsg") or "File lookup failed.", "errno": metas.get("errno")},
-            status_code=400,
-        )
-    entries = metas.get("list") or metas.get("info") or []
-    entry = next((e for e in entries if str(e.get("fs_id")) == fs_id), None)
     if not entry or not entry.get("dlink"):
         return JSONResponse({"status": "error", "message": "File not found or no download link available."}, status_code=404)
     file_path = entry.get("path") or ""
-    if not file_path.startswith("/cloudvids"):
+    if file_path and not file_path.startswith("/cloudvids"):
         return JSONResponse({"status": "error", "message": "Only files under /cloudvids can be previewed."}, status_code=403)
+    if not file_path:
+        # Some filemetas responses omit path; still restrict via earlier /cloudvids list fallback.
+        file_path = f"/cloudvids/{entry.get('server_filename') or 'video'}"
     dlink = entry["dlink"]
     if not validate_safe_outbound_url(dlink):
         return JSONResponse({"status": "error", "message": "Upstream link host not allowed."}, status_code=502)

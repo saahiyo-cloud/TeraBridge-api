@@ -31,6 +31,16 @@ def _get_bool(key: str, default: bool) -> bool:
         return default
     return val.strip().lower() not in ("0", "false", "no", "off")
 
+def _get_float(key: str, default: float) -> float:
+    val = os.environ.get(key)
+    if val is None or val.strip() == "":
+        return default
+    try:
+        return float(val.strip())
+    except (ValueError, TypeError):
+        logger.warning("Invalid float for env var %s=%r; using default %s", key, val, default)
+        return default
+
 # ─── Core API settings ────────────────────────────────────────────────
 API_KEY         = os.environ.get("API_KEY")
 _explicit_hmac  = os.environ.get("HMAC_SECRET")
@@ -123,9 +133,24 @@ ALLOWED_ORIGINS = frozenset(
 # ─── Misc ─────────────────────────────────────────────────────────────
 REDIRECT_SEGMENTS        = os.environ.get("REDIRECT_SEGMENTS", "False").lower() in ("true", "1")
 NOTIFICATION_WEBHOOK_URL = os.environ.get("NOTIFICATION_WEBHOOK_URL")
-CONFIG_CHECK_INTERVAL    = 60  # seconds between dynamic config refreshes
+CONFIG_CHECK_INTERVAL    = 15  # seconds between dynamic config refreshes (proxy/account sync)
 ALLOW_LEGACY_SIGNATURES  = _get_bool("ALLOW_LEGACY_SIGNATURES", False)
 RESOLVE_TIMEOUT_SECONDS  = _get_int("RESOLVE_TIMEOUT_SECONDS", 60)
+# Per-proxy attempt budget for resolve/stream failover (fail fast, rotate).
+PROXY_ATTEMPT_TIMEOUT_SECONDS = _get_float("PROXY_ATTEMPT_TIMEOUT_SECONDS", 12.0)
+PROXY_MAX_RESOLVE_RETRIES     = _get_int("PROXY_MAX_RESOLVE_RETRIES", 5)
+PROXY_CONNECT_TIMEOUT_SECONDS = _get_float("PROXY_CONNECT_TIMEOUT_SECONDS", 8.0)
+PROXY_READ_TIMEOUT_SECONDS    = _get_float("PROXY_READ_TIMEOUT_SECONDS", 20.0)
+MANIFEST_CACHE_TTL_SECONDS    = _get_int("MANIFEST_CACHE_TTL_SECONDS", 3600)
+PROXY_HEALTH_ALERT_MIN        = _get_int("PROXY_HEALTH_ALERT_MIN", 5)
+
+# Absolute public origin used when building signed proxy URLs (download /
+# stream / thumbnail). Set this on VPS / behind Docker so responses never
+# leak 127.0.0.1 even when a request was served via loopback or a cached
+# entry was first built that way. Example: http://51.79.255.136:8000
+_public_base = (os.environ.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+PUBLIC_BASE_URL = _public_base or None
+
 
 # ─── Outbound TeraBox Proxy (Bypasses Datacenter IP Blocks / CAPTCHA) ──
 OUTBOUND_PROXY = (

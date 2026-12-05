@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TeraBridge — Cloudvids Manager</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
   <script>
     tailwind.config = {
       darkMode: 'class',
@@ -1958,22 +1959,128 @@
       }
     }
 
+    let previewRequestSeq = 0;
+    let previewHls = null;
+    let previewSegPlayer = null;
+
+    function stopPreviewPlayback() {
+      const player = document.getElementById('previewPlayer');
+      if (previewHls) {
+        try { previewHls.destroy(); } catch (_) {}
+        previewHls = null;
+      }
+      if (previewSegPlayer) {
+        try { previewSegPlayer.destroy(); } catch (_) {}
+        previewSegPlayer = null;
+      }
+      player.pause();
+      player.removeAttribute('src');
+      player.load();
+    }
+
+    function attachSegmentedMp4Preview(player, playlistUrl) {
+      // Terabox owned-file streaming is a list of independent short MP4 clips
+      // (ftyp+moov+mdat), not MPEG-TS — play them back-to-back with prefetch.
+      let destroyed = false;
+      let segments = [];
+      let index = 0;
+
+      const onEnded = () => {
+        if (destroyed) return;
+        if (index + 1 < segments.length) loadIndex(index + 1, true);
+      };
+
+      function loadIndex(i, autoplay) {
+        if (destroyed || i < 0 || i >= segments.length) return;
+        index = i;
+        const onReady = () => {
+          player.removeEventListener('loadeddata', onReady);
+          if (destroyed) return;
+          if (autoplay) player.play().catch(() => {});
+          if (i + 1 < segments.length) {
+            // Warm HTTP cache for the next clip while this one plays.
+            try { fetch(segments[i + 1].url, { cache: 'force-cache' }).catch(() => {}); } catch (_) {}
+          }
+        };
+        player.addEventListener('loadeddata', onReady);
+        player.src = segments[i].url;
+        player.load();
+      }
+
+      player.addEventListener('ended', onEnded);
+      previewSegPlayer = {
+        destroy() {
+          destroyed = true;
+          player.removeEventListener('ended', onEnded);
+        }
+      };
+
+      fetch(playlistUrl)
+        .then(r => r.json().then(d => ({ ok: r.ok, d })))
+        .then(({ ok, d }) => {
+          if (destroyed) return;
+          if (!ok || d.status !== 'success' || !Array.isArray(d.segments) || !d.segments.length) {
+            showToast(d.message || 'Segment playlist unavailable', true);
+            return;
+          }
+          segments = d.segments;
+          loadIndex(0, true);
+        })
+        .catch(e => {
+          if (!destroyed) showToast(`Preview failed: ${e.message}`, true);
+        });
+    }
+
+    function attachPreviewSource(player, url, mode) {
+      if (mode === 'segmented_mp4') {
+        attachSegmentedMp4Preview(player, url);
+        return;
+      }
+      // Legacy / debug HLS path (only works for true MPEG-TS playlists).
+      if (mode === 'hls') {
+        if (window.Hls && Hls.isSupported()) {
+          previewHls = new Hls({
+            enableWorker: true,
+            lowLatencyMode: false,
+            backBufferLength: 30,
+          });
+          previewHls.loadSource(url);
+          previewHls.attachMedia(player);
+          previewHls.on(Hls.Events.MANIFEST_PARSED, () => {
+            player.play().catch(() => {});
+          });
+          previewHls.on(Hls.Events.ERROR, (_, data) => {
+            if (data?.fatal) {
+              showToast(`HLS preview failed (${data.type})`, true);
+            }
+          });
+          return;
+        }
+        if (player.canPlayType('application/vnd.apple.mpegurl')) {
+          player.src = url;
+          player.play().catch(() => {});
+          return;
+        }
+        showToast('HLS not supported in this browser', true);
+        return;
+      }
+      player.src = url;
+      player.play().catch(() => {});
+    }
+
     function openPreview(path, filename, fsid, sizeMb) {
       document.getElementById('modalFilename').textContent = filename;
       document.getElementById('modalFsid').textContent = `fs_id: ${fsid}`;
       document.getElementById('modalPath').textContent = `Path: ${path}`;
       document.getElementById('modalSize').textContent = `Size: ${sizeMb} MB`;
 
-      const player = document.getElementById('previewPlayer');
-      player.pause();
-      player.removeAttribute('src');
-      player.load();
-
+      stopPreviewPlayback();
       document.getElementById('previewModal').classList.remove('hidden');
 
       // <video> cannot send the X-API-Key header, so fetch a short-lived signed URL first.
       const acc = document.getElementById('accountSelect').value || 'active';
       const reqId = ++previewRequestSeq;
+      const player = document.getElementById('previewPlayer');
       fetch(`/api/admin/cloudvids/preview_url?fs_id=${encodeURIComponent(fsid)}&account_id=${encodeURIComponent(acc)}`, { headers: getAuthHeaders() })
         .then(r => r.json().then(d => ({ ok: r.ok, d })))
         .then(({ ok, d }) => {
@@ -1982,22 +2089,16 @@
             showToast(d.message || 'Preview unavailable', true);
             return;
           }
-          player.src = d.url;
-          player.play().catch(() => {});
+          attachPreviewSource(player, d.url, d.mode || 'progressive');
         })
         .catch(e => {
           if (reqId === previewRequestSeq) showToast(`Preview failed: ${e.message}`, true);
         });
     }
 
-    let previewRequestSeq = 0;
-
     function closePreviewModal() {
       previewRequestSeq++;
-      const player = document.getElementById('previewPlayer');
-      player.pause();
-      player.removeAttribute('src');
-      player.load();
+      stopPreviewPlayback();
       document.getElementById('previewModal').classList.add('hidden');
     }
 

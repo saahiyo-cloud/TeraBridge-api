@@ -24,6 +24,7 @@ from api.config import (
     MAX_REQUEST_BODY_SIZE_BYTES,
     ON_RENDER,
     ON_VERCEL,
+    PUBLIC_BASE_URL,
     REQUEST_TIMEOUT_SECONDS,
     TRUSTED_PROXY_CIDRS,
 )
@@ -217,6 +218,8 @@ def client_ip(request: Request) -> str:
 
 def request_base_url(request: Request) -> str:
     """Return the scheme+host base URL for building absolute proxy URLs."""
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
     scheme = request.url.scheme
     if ON_RENDER or ON_VERCEL:
         scheme = "https"
@@ -474,6 +477,7 @@ class RequestTimeoutMiddleware:
         "/api/stream/segment",
         "/api/stream/segment.ts",
         "/api/admin/cloudvids/stream",
+        "/api/admin/cloudvids/segment.ts",
     )
 
     def __init__(self, app, timeout_seconds: float = REQUEST_TIMEOUT_SECONDS):

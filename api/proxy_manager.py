@@ -41,6 +41,8 @@ logger.setLevel(logging.INFO)
 REDIS_PROXY_POOL_KEY = "terabridge:proxy_pool"
 REDIS_SINGLE_PROXY_KEY = "terabridge:outbound_proxy"
 DEFAULT_COOLDOWN_SECONDS = 300.0  # 5 minutes
+# Envelope version for Redis payloads. Legacy bare lists are treated as revision 0.
+REDIS_POOL_PAYLOAD_VERSION = 1
 
 
 # ─── URL Normalization & Masking ──────────────────────────────────────
@@ -238,6 +240,10 @@ class ProxyPoolManager:
         self._thread_lock = threading.RLock()
         self._initialized = False
         self._persist_to_redis = persist_to_redis
+        # Monotonic membership revision. Admin set/clear/add bumps this; health-only
+        # Redis writes are refused when a newer revision already exists (stops stale
+        # gunicorn workers / sibling deploys from resurrecting an old proxy list).
+        self._revision: int = 0
 
     def get_total_count(self) -> int:
         with self._thread_lock:
@@ -269,6 +275,7 @@ class ProxyPoolManager:
                 "total": len(self._entries),
                 "healthy": healthy,
                 "cooldown": cooldown,
+                "revision": self._revision,
                 "proxies": proxies_data,
             }
 
@@ -326,8 +333,12 @@ class ProxyPoolManager:
 
             self._entries = new_entries
             self._rr_index = 0
-            self.save_to_redis()
-            logger.info("Proxy pool updated: %d active proxies", len(self._entries))
+            self.save_to_redis(membership_change=True)
+            logger.info(
+                "Proxy pool updated: %d active proxies (revision=%d)",
+                len(self._entries),
+                self._revision,
+            )
             return len(self._entries)
 
     def add_proxies(self, proxy_inputs: list[str] | str | None) -> int:
@@ -343,8 +354,13 @@ class ProxyPoolManager:
                     added += 1
 
             if added > 0:
-                self.save_to_redis()
-                logger.info("Added %d new proxies to pool (total: %d)", added, len(self._entries))
+                self.save_to_redis(membership_change=True)
+                logger.info(
+                    "Added %d new proxies to pool (total: %d, revision=%d)",
+                    added,
+                    len(self._entries),
+                    self._revision,
+                )
             return added
 
     def clear_proxies(self) -> None:
@@ -360,8 +376,8 @@ class ProxyPoolManager:
             self._client_loops.clear()
             self._entries.clear()
             self._rr_index = 0
-            self.save_to_redis()
-            logger.info("Proxy pool cleared")
+            self.save_to_redis(membership_change=True)
+            logger.info("Proxy pool cleared (revision=%d)", self._revision)
 
     # ── Proxy Selection & Context ─────────────────────────────────────
 
@@ -424,11 +440,18 @@ class ProxyPoolManager:
             # Deferred import from downloader to prevent circular startup import
             from downloader import HEADERS, COOKIES_DICT
             limits = httpx.Limits(max_keepalive_connections=20, max_connections=50, keepalive_expiry=60.0)
+            try:
+                from api.config import PROXY_CONNECT_TIMEOUT_SECONDS, PROXY_READ_TIMEOUT_SECONDS
+                connect_t = float(PROXY_CONNECT_TIMEOUT_SECONDS)
+                read_t = float(PROXY_READ_TIMEOUT_SECONDS)
+            except Exception:
+                connect_t, read_t = 8.0, 20.0
             client = httpx.AsyncClient(
                 headers=HEADERS,
                 cookies=COOKIES_DICT,
                 limits=limits,
-                timeout=httpx.Timeout(connect=25.0, read=30.0, write=20.0, pool=10.0),
+                # Fail fast so resolve/stream can rotate to the next proxy.
+                timeout=httpx.Timeout(connect=connect_t, read=read_t, write=20.0, pool=10.0),
                 proxy=proxy_url,
                 http2=False,  # HTTP/1.1 is more robust with authenticated proxies
             )
@@ -539,7 +562,7 @@ class ProxyPoolManager:
                         mask_proxy(proxy_url),
                         reason,
                     )
-                    self.save_to_redis()
+                    self._persist_health_or_resync()
                     return
 
                 # Hard quarantine with exponential backoff on repeated failures
@@ -564,8 +587,17 @@ class ProxyPoolManager:
                         )
                     except Exception:
                         pass
-                # Sync to Redis asynchronously or in memory
-                self.save_to_redis()
+                self._persist_health_or_resync()
+
+    def _persist_health_or_resync(self) -> None:
+        """Write health state, or adopt a newer Redis membership if we are stale."""
+        if self.save_to_redis(membership_change=False):
+            return
+        # Another worker/deploy already replaced the pool — drop local stale membership.
+        try:
+            self.load_from_redis()
+        except Exception as exc:
+            logger.warning("Failed to resync proxy pool after stale health save: %s", exc)
 
     async def probe_quarantined_proxies(self) -> dict[str, Any]:
         """
@@ -618,11 +650,88 @@ class ProxyPoolManager:
 
         await asyncio.gather(*[_test_cooling_entry(e) for e in cooling], return_exceptions=True)
         if restored > 0 or extended > 0:
-            self.save_to_redis()
+            self._persist_health_or_resync()
 
         return {"probed": len(cooling), "restored": restored, "extended": extended}
 
     # ── Redis Persistence ─────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_redis_pool_payload(raw_data: str | bytes | None) -> tuple[int, list | None]:
+        """
+        Return (revision, entries_list_or_None).
+
+        ``entries_list`` is:
+          - ``[]`` for an intentional empty pool
+          - a non-empty list of entry dicts/strings
+          - ``None`` when the key is missing / unparseable
+        """
+        if raw_data is None:
+            return 0, None
+        if isinstance(raw_data, bytes):
+            raw_data = raw_data.decode("utf-8")
+        if not raw_data:
+            return 0, None
+        try:
+            parsed = json.loads(raw_data)
+        except Exception:
+            return 0, None
+
+        if isinstance(parsed, dict) and "entries" in parsed:
+            rev = parsed.get("revision", 0)
+            try:
+                rev = int(rev)
+            except (TypeError, ValueError):
+                rev = 0
+            entries = parsed.get("entries")
+            if not isinstance(entries, list):
+                return rev, None
+            return rev, entries
+
+        # Legacy: bare JSON list of entries
+        if isinstance(parsed, list):
+            return 0, parsed
+        return 0, None
+
+    def _entries_from_redis_items(self, entries_list: list) -> list[ProxyEntry]:
+        loaded: list[ProxyEntry] = []
+        for item in entries_list:
+            if isinstance(item, dict) and item.get("url"):
+                loaded.append(ProxyEntry.from_dict(item))
+            elif isinstance(item, str):
+                norm = normalize_proxy(item)
+                if norm:
+                    loaded.append(ProxyEntry(url=norm, raw=item))
+        return loaded
+
+    def _apply_loaded_entries(self, loaded: list[ProxyEntry], revision: int) -> None:
+        with self._thread_lock:
+            existing_map = {e.url: e for e in self._entries}
+            merged: list[ProxyEntry] = []
+            for entry in loaded:
+                if entry.url in existing_map:
+                    curr = existing_map[entry.url]
+                    entry.success_count = max(entry.success_count, curr.success_count)
+                    entry.failure_count = max(entry.failure_count, curr.failure_count)
+                    # Keep the fresher cooldown/error from Redis when present
+                    if entry.consecutive_failures < curr.consecutive_failures and entry.status == "healthy":
+                        entry.consecutive_failures = curr.consecutive_failures
+                merged.append(entry)
+
+            active_urls = {e.url for e in merged}
+            for url, cl in list(self._clients.items()):
+                if url not in active_urls:
+                    try:
+                        if not cl.is_closed:
+                            asyncio.create_task(cl.aclose())
+                    except Exception:
+                        pass
+                    self._clients.pop(url, None)
+                    self._client_loops.pop(url, None)
+
+            self._entries = merged
+            self._revision = max(0, int(revision))
+            self._rr_index = 0
 
     def load_from_redis(self) -> None:
         """Load proxy pool state from Redis, with fallback to env vars."""
@@ -634,59 +743,44 @@ class ProxyPoolManager:
         if redis_client:
             try:
                 raw_data = redis_client.get(REDIS_PROXY_POOL_KEY)
-                if isinstance(raw_data, bytes):
-                    raw_data = raw_data.decode("utf-8")
-                if raw_data:
-                    entries_list = json.loads(raw_data)
-                    if isinstance(entries_list, list) and not entries_list:
-                        # A stored empty list means the admin cleared the pool on
-                        # purpose; do not fall back to env proxies.
-                        with self._thread_lock:
-                            for url, cl in list(self._clients.items()):
-                                try:
-                                    if not cl.is_closed:
-                                        asyncio.create_task(cl.aclose())
-                                except Exception:
-                                    pass
-                            self._clients.clear()
-                            self._client_loops.clear()
-                            self._entries = []
-                            self._rr_index = 0
-                        logger.info("Proxy pool in Redis is intentionally empty (direct mode)")
-                        return
-                    loaded: list[ProxyEntry] = []
-                    for item in entries_list:
-                        if isinstance(item, dict) and item.get("url"):
-                            loaded.append(ProxyEntry.from_dict(item))
-                        elif isinstance(item, str):
-                            norm = normalize_proxy(item)
-                            if norm:
-                                loaded.append(ProxyEntry(url=norm, raw=item))
+                revision, entries_list = self._parse_redis_pool_payload(raw_data)
+                if entries_list is not None and not entries_list:
+                    # Intentional empty pool — do not fall back to env proxies.
+                    with self._thread_lock:
+                        for url, cl in list(self._clients.items()):
+                            try:
+                                if not cl.is_closed:
+                                    asyncio.create_task(cl.aclose())
+                            except Exception:
+                                pass
+                        self._clients.clear()
+                        self._client_loops.clear()
+                        self._entries = []
+                        self._rr_index = 0
+                        self._revision = revision
+                    logger.info(
+                        "Proxy pool in Redis is intentionally empty (direct mode, revision=%d)",
+                        revision,
+                    )
+                    return
+                if entries_list:
+                    loaded = self._entries_from_redis_items(entries_list)
                     if loaded:
                         with self._thread_lock:
-                            existing_map = {e.url: e for e in self._entries}
-                            merged: list[ProxyEntry] = []
-                            for entry in loaded:
-                                if entry.url in existing_map:
-                                    curr = existing_map[entry.url]
-                                    entry.success_count = max(entry.success_count, curr.success_count)
-                                    entry.failure_count = max(entry.failure_count, curr.failure_count)
-                                merged.append(entry)
-
-                            # Clean up removed proxy clients
-                            active_urls = {e.url for e in merged}
-                            for url, cl in list(self._clients.items()):
-                                if url not in active_urls:
-                                    try:
-                                        if not cl.is_closed:
-                                            asyncio.create_task(cl.aclose())
-                                    except Exception:
-                                        pass
-                                    self._clients.pop(url, None)
-                                    self._client_loops.pop(url, None)
-
-                            self._entries = merged
-                        logger.info("Loaded and synchronized %d proxies from Redis pool", len(self._entries))
+                            # Ignore older Redis snapshots once we have a newer local membership.
+                            if revision < self._revision and self._entries:
+                                logger.debug(
+                                    "Skipping Redis proxy load (local revision %d > redis %d)",
+                                    self._revision,
+                                    revision,
+                                )
+                                return
+                        self._apply_loaded_entries(loaded, revision)
+                        logger.info(
+                            "Loaded and synchronized %d proxies from Redis pool (revision=%d)",
+                            len(loaded),
+                            revision,
+                        )
                         return
             except Exception as exc:
                 logger.warning("Failed to load proxy pool from Redis: %s", exc)
@@ -700,13 +794,16 @@ class ProxyPoolManager:
                     norm = normalize_proxy(single)
                     if norm:
                         with self._thread_lock:
+                            if self._revision > 0 and self._entries:
+                                return
                             self._entries = [ProxyEntry(url=norm, raw=single)]
+                            self._revision = 0
                         logger.info("Imported single proxy from Redis: %s", mask_proxy(norm))
                         return
             except Exception:
                 pass
 
-        # Fallback to environment variables
+        # Fallback to environment variables (membership write bumps revision)
         env_proxies = os.environ.get("TERABOX_OUTBOUND_PROXIES")
         if env_proxies:
             self.set_proxies(env_proxies)
@@ -724,23 +821,78 @@ class ProxyPoolManager:
                         self._entries = [ProxyEntry(url=norm, raw=single_env)]
                     logger.info("Configured default proxy from env: %s", mask_proxy(norm))
 
-    def save_to_redis(self) -> None:
-        """Persist current proxy pool state to Redis."""
+    def save_to_redis(self, membership_change: bool = False) -> bool:
+        """
+        Persist current proxy pool state to Redis.
+
+        ``membership_change=True`` (set/clear/add): bump revision and overwrite.
+        ``membership_change=False`` (health/cooldown): only write when local
+        revision still matches Redis and URL membership is unchanged — prevents
+        stale workers from resurrecting an old proxy list.
+        """
         if not self._persist_to_redis:
-            return
+            return True
         from api.redis_client import redis_client
         if not redis_client:
-            return
+            return True
         try:
-            payload = json.dumps([e.serialize_for_redis() for e in self._entries])
+            with self._thread_lock:
+                local_urls = [e.url for e in self._entries]
+                local_entries_payload = [e.serialize_for_redis() for e in self._entries]
+                local_rev = self._revision
+
+            remote_raw = redis_client.get(REDIS_PROXY_POOL_KEY)
+            remote_rev, remote_entries = self._parse_redis_pool_payload(remote_raw)
+            remote_urls: list[str] = []
+            if remote_entries:
+                for item in remote_entries:
+                    if isinstance(item, dict) and item.get("url"):
+                        remote_urls.append(item["url"])
+                    elif isinstance(item, str):
+                        norm = normalize_proxy(item)
+                        if norm:
+                            remote_urls.append(norm)
+
+            if membership_change:
+                new_rev = max(local_rev, remote_rev) + 1
+                with self._thread_lock:
+                    self._revision = new_rev
+                    local_entries_payload = [e.serialize_for_redis() for e in self._entries]
+                    local_urls = [e.url for e in self._entries]
+            else:
+                if remote_entries is not None and remote_rev > local_rev:
+                    logger.info(
+                        "Skipping stale proxy health save (local revision %d < redis %d)",
+                        local_rev,
+                        remote_rev,
+                    )
+                    return False
+                if remote_entries is not None and set(remote_urls) != set(local_urls):
+                    logger.info(
+                        "Skipping proxy health save: local membership (%d) != redis (%d)",
+                        len(local_urls),
+                        len(remote_urls),
+                    )
+                    return False
+                new_rev = max(local_rev, remote_rev)
+
+            payload = json.dumps(
+                {
+                    "v": REDIS_POOL_PAYLOAD_VERSION,
+                    "revision": new_rev,
+                    "updated_at": int(time.time()),
+                    "entries": local_entries_payload,
+                }
+            )
             redis_client.set(REDIS_PROXY_POOL_KEY, payload)
-            # Also keep single proxy key in sync for backwards compatibility
-            if self._entries:
-                redis_client.set(REDIS_SINGLE_PROXY_KEY, self._entries[0].url)
+            if local_urls:
+                redis_client.set(REDIS_SINGLE_PROXY_KEY, local_urls[0])
             else:
                 redis_client.delete(REDIS_SINGLE_PROXY_KEY)
+            return True
         except Exception as exc:
             logger.warning("Failed to persist proxy pool to Redis: %s", exc)
+            return False
 
     async def close_all(self) -> None:
         """Close all cached HTTP clients on shutdown."""
