@@ -133,6 +133,8 @@ class ProxyEntry:
         consecutive_failures: int = 0,
         last_error: str | None = None,
         added_at: float | None = None,
+        latency_ewma_ms: float | None = None,
+        latency_samples: int = 0,
     ):
         self.url = url
         self.raw = raw or url
@@ -144,6 +146,11 @@ class ProxyEntry:
         self.consecutive_failures = int(consecutive_failures or 0)
         self.last_error = last_error
         self.added_at = float(added_at or time.time())
+        # Exponential moving average of observed RTT (ms). None = unknown.
+        self.latency_ewma_ms = (
+            float(latency_ewma_ms) if latency_ewma_ms is not None else None
+        )
+        self.latency_samples = int(latency_samples or 0)
 
     def is_cooling_down(self) -> bool:
         if self.status != "cooldown":
@@ -159,6 +166,20 @@ class ProxyEntry:
             return 0
         return max(0, int(self.cooldown_until - time.time()))
 
+    def record_latency(self, latency_ms: float, alpha: float = 0.3) -> None:
+        """Update EWMA latency from a successful probe/resolve sample."""
+        try:
+            sample = float(latency_ms)
+        except (TypeError, ValueError):
+            return
+        if sample <= 0:
+            return
+        if self.latency_ewma_ms is None:
+            self.latency_ewma_ms = sample
+        else:
+            self.latency_ewma_ms = (alpha * sample) + ((1.0 - alpha) * self.latency_ewma_ms)
+        self.latency_samples += 1
+
     def to_dict(self) -> dict[str, Any]:
         cooling = self.is_cooling_down()
         return {
@@ -172,6 +193,8 @@ class ProxyEntry:
             "consecutive_failures": self.consecutive_failures,
             "last_error": self.last_error,
             "added_at": int(self.added_at),
+            "latency_ewma_ms": round(self.latency_ewma_ms, 1) if self.latency_ewma_ms is not None else None,
+            "latency_samples": self.latency_samples,
         }
 
     def serialize_for_redis(self) -> dict[str, Any]:
@@ -186,6 +209,8 @@ class ProxyEntry:
             "consecutive_failures": self.consecutive_failures,
             "last_error": self.last_error,
             "added_at": self.added_at,
+            "latency_ewma_ms": self.latency_ewma_ms,
+            "latency_samples": self.latency_samples,
         }
 
     @classmethod
@@ -201,6 +226,8 @@ class ProxyEntry:
             consecutive_failures=data.get("consecutive_failures", 0),
             last_error=data.get("last_error"),
             added_at=data.get("added_at"),
+            latency_ewma_ms=data.get("latency_ewma_ms"),
+            latency_samples=data.get("latency_samples", 0),
         )
 
 
@@ -383,10 +410,13 @@ class ProxyPoolManager:
 
     def get_next_proxy(self) -> ProxyEntry | None:
         """
-        Select the next eligible proxy using round-robin.
+        Select the next eligible proxy, preferring lower observed latency.
 
-        If all proxies are cooling down, returns the proxy closest to cooldown
-        expiration as a best-effort fallback.
+        Healthy proxies with known EWMA latency are ranked fastest-first; we
+        round-robin within the fastest third (min 3) so load still spreads.
+        Unknown-latency proxies are treated as slower so they get explored less
+        once the pool has real samples. If all proxies are cooling down, returns
+        the proxy closest to cooldown expiration as a best-effort fallback.
         """
         with self._thread_lock:
             if not self._entries:
@@ -396,8 +426,17 @@ class ProxyPoolManager:
             eligible = [e for e in self._entries if not e.is_cooling_down()]
 
             if eligible:
-                entry = eligible[self._rr_index % len(eligible)]
-                self._rr_index = (self._rr_index + 1) % len(eligible)
+                def _latency_score(e: ProxyEntry) -> float:
+                    if e.latency_ewma_ms is None or e.latency_ewma_ms <= 0:
+                        # Prefer exploring unknowns over known-slow, but not over known-fast.
+                        return 3500.0
+                    return float(e.latency_ewma_ms)
+
+                ranked = sorted(eligible, key=_latency_score)
+                top_n = max(3, (len(ranked) + 2) // 3)
+                pool = ranked[:top_n]
+                entry = pool[self._rr_index % len(pool)]
+                self._rr_index = (self._rr_index + 1) % len(pool)
                 entry.last_used = time.time()
                 return entry
 
@@ -519,8 +558,8 @@ class ProxyPoolManager:
 
     # ── Feedback & Quarantine ─────────────────────────────────────────
 
-    def mark_success(self, proxy_url: str | None) -> None:
-        """Record a successful request through this proxy."""
+    def mark_success(self, proxy_url: str | None, latency_ms: float | None = None) -> None:
+        """Record a successful request through this proxy (optional RTT sample)."""
         if not proxy_url:
             return
         with self._thread_lock:
@@ -530,6 +569,8 @@ class ProxyPoolManager:
                 entry.consecutive_failures = 0
                 entry.status = "healthy"
                 entry.last_error = None
+                if latency_ms is not None:
+                    entry.record_latency(latency_ms)
 
     def mark_failure(
         self,

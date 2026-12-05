@@ -330,74 +330,82 @@ async def resolve_share_session(surl, link):
     """
     share_url = link if "://" in link else f"https://{link}"
     parsed = urllib.parse.urlparse(share_url)
-    bases = [
-        f"{parsed.scheme or 'https'}://{parsed.netloc}",
-        BASE_PUBLIC,
-        "https://1024terabox.com",
-        "https://www.1024tera.com",
-        "https://terabox.app",
-        "https://freeterabox.com",
-        "https://www.terabox.club",
-        "https://terasharelink.com",
-        BASE_API,
-    ]
+    # Short host list first — long waterfalls burn seconds on already-good share domains.
+    bases = _share_list_hosts(link)
+    shorturls = [surl, f"1{surl}" if not surl.startswith("1") else surl[1:]]
+    if "://" in link and "/s/1" in link and not surl.startswith("1"):
+        shorturls = [f"1{surl}", surl]
+
+    async def _try_bases(base_list: list[str]) -> dict | None:
+        seen: set[str] = set()
+        for base in base_list:
+            if not base or base in seen:
+                continue
+            seen.add(base)
+            for shorturl in shorturls:
+                params = {
+                    "app_id": "250528", "shorturl": shorturl, "root": "1",
+                    "web": "1", "channel": "dubox", "clienttype": "0", "jsToken": JSTOKEN,
+                }
+                try:
+                    response = await get_session().get(
+                        f"{base}/api/shorturlinfo",
+                        params=params,
+                        headers={**HEADERS, "Referer": f"{base}/"},
+                        follow_redirects=True,
+                        timeout=8.0,
+                    )
+                    data = response.json()
+                except (httpx.HTTPError, ValueError):
+                    continue
+                if data.get("errno") == 0:
+                    randsk = urllib.parse.unquote(data.get("randsk", ""))
+                    if randsk:
+                        target_domains = {
+                            parsed.hostname,
+                            urllib.parse.urlparse(base).hostname,
+                            urllib.parse.urlparse(BASE_API).hostname,
+                            ".1024terabox.com",
+                            ".terabox.com",
+                            ".1024tera.com",
+                            ".terabox.app",
+                        }
+                        for domain in target_domains:
+                            if domain:
+                                try:
+                                    get_session().cookies.set("TSID", randsk, domain=domain, path="/")
+                                except Exception:
+                                    pass
+                    return data
+        return None
+
+    # Prefer API shorturlinfo first (saves a full HTML share-page RTT).
+    hit = await _try_bases(bases)
+    if hit:
+        return hit
+
+    # Fallback: warm the share page to discover the final host, then retry.
     try:
         warmup = await get_session().get(
             share_url,
             headers={**HEADERS, "Referer": f"{parsed.scheme or 'https'}://{parsed.netloc}/"},
             follow_redirects=True,
-            timeout=15.0,
+            timeout=8.0,
         )
         final_base = f"{warmup.url.scheme}://{warmup.url.host}"
-        bases.insert(0, final_base)
+        hit = await _try_bases([final_base, *[b for b in bases if b != final_base]])
+        if hit:
+            return hit
     except httpx.HTTPError:
         pass
-    seen = set()
-    for base in bases:
-        if not base or base in seen:
-            continue
-        seen.add(base)
-        for shorturl in (surl, f"1{surl}" if not surl.startswith("1") else surl[1:]):
-            params = {
-                "app_id": "250528", "shorturl": shorturl, "root": "1",
-                "web": "1", "channel": "dubox", "clienttype": "0", "jsToken": JSTOKEN,
-            }
-            try:
-                response = await get_session().get(
-                    f"{base}/api/shorturlinfo",
-                    params=params,
-                    headers={**HEADERS, "Referer": f"{base}/"},
-                    follow_redirects=True,
-                    timeout=15.0,
-                )
-                data = response.json()
-            except (httpx.HTTPError, ValueError):
-                continue
-            if data.get("errno") == 0:
-                randsk = urllib.parse.unquote(data.get("randsk", ""))
-                if randsk:
-                    target_domains = {
-                        parsed.hostname,
-                        urllib.parse.urlparse(base).hostname,
-                        urllib.parse.urlparse(BASE_API).hostname,
-                        ".1024terabox.com",
-                        ".terabox.com",
-                        ".1024tera.com",
-                        ".terabox.app",
-                    }
-                    for domain in target_domains:
-                        if domain:
-                            try:
-                                get_session().cookies.set("TSID", randsk, domain=domain, path="/")
-                            except Exception:
-                                pass
-                return data
     return {}
 
 
 async def wait_for_transfer(task_id, bdstoken_val):
     """Wait until TeraBox confirms an asynchronous share copy completed."""
-    for _ in range(60):
+    # Poll aggressively at first (transfer often finishes in <2s), then ease off.
+    delays = (0.4, 0.6, 0.8, 1.0, 1.2, 1.5)
+    for i in range(40):
         response = await get_session().get(
             f"{BASE_API}/share/taskquery",
             params={
@@ -413,7 +421,7 @@ async def wait_for_transfer(task_id, bdstoken_val):
             return {"errno": 0}
         if status in (3, "failed") or result.get("errno", 0) not in (0,):
             return result
-        await asyncio.sleep(2)
+        await asyncio.sleep(delays[min(i, len(delays) - 1)])
     return {"errno": -1, "errmsg": "Timed out waiting for TeraBox transfer"}
 
 
@@ -869,13 +877,20 @@ async def resolve_link(link, action="d", wait_for_transcoding=False, quality=Non
     logic in index.py deduplicates requests for the *same* link.
     """
     from api.proxy_manager import proxy_manager
+    t_wall = time.perf_counter()
     async with proxy_manager.acquire_context(proxy_override=proxy_override) as pctx:
         try:
             res = await _resolve_link(link, action, wait_for_transcoding, quality)
             errno = res.get("errno")
+            wall_ms = (time.perf_counter() - t_wall) * 1000.0
+            if isinstance(res, dict):
+                timings = res.setdefault("timings", {})
+                timings["wall_ms"] = round(wall_ms, 1)
+                if pctx.proxy_url:
+                    timings["proxy"] = pctx.proxy_url.split("@")[-1] if "@" in pctx.proxy_url else pctx.proxy_url
             if errno == 0:
                 if pctx.proxy_url:
-                    proxy_manager.mark_success(pctx.proxy_url)
+                    proxy_manager.mark_success(pctx.proxy_url, latency_ms=wall_ms)
             elif errno in (400141, 400810):
                 if pctx.proxy_url:
                     proxy_manager.mark_failure(
@@ -904,66 +919,101 @@ async def resolve_link(link, action="d", wait_for_transcoding=False, quality=Non
             raise
 
 
+def _share_list_hosts(link: str) -> list[str]:
+    """Prefer the input share host; only fall back to a short mirror list."""
+    share_url = link if "://" in link else f"https://{link}"
+    parsed_req = urllib.parse.urlparse(share_url)
+    hosts: list[str] = []
+    if parsed_req.netloc and not any(h in parsed_req.netloc for h in ("localhost", "127.0.0.1")):
+        hosts.append(f"{parsed_req.scheme or 'https'}://{parsed_req.netloc}")
+
+    netloc = (parsed_req.netloc or "").lower()
+    known_share = any(
+        tip in netloc
+        for tip in (
+            "terabox", "1024tera", "freeterabox", "nephobox", "mirrobox",
+            "gibibox", "momerybox", "terashare", "dubox",
+        )
+    )
+    # Known share domains rarely need a long waterfall — keep 2–3 backups.
+    fallbacks = (
+        ("https://1024terabox.com", "https://www.1024tera.com", BASE_PUBLIC)
+        if known_share
+        else (
+            BASE_PUBLIC,
+            "https://1024terabox.com",
+            "https://www.1024tera.com",
+            "https://terabox.app",
+            "https://freeterabox.com",
+            "https://www.terabox.club",
+            "https://terasharelink.com",
+            BASE_API,
+        )
+    )
+    for h in fallbacks:
+        if h and h not in hosts:
+            hosts.append(h)
+    return hosts
+
+
 async def _resolve_link(link, action="d", wait_for_transcoding=False, quality=None):
     """
     Exposes the core resolution logic.
     Returns a dict with metadata, transfer status, direct links, or streaming playlists.
     """
+    timings: dict[str, float] = {}
+
+    def _mark(step: str, started: float) -> None:
+        timings[f"{step}_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+
     # Refresh tokens for this request — returns local copies so concurrent
     # calls don't stomp each other's globals mid-request.
+    t_step = time.perf_counter()
     try:
         bdstoken, jstoken, _ = await refresh_account_tokens()
     except RuntimeError as e:
-        return {"errno": -1, "error": f"Session cookie expired: {e}"}
+        return {"errno": -1, "error": f"Session cookie expired: {e}", "timings": timings}
     except Exception as e:
         err_msg = str(e) or type(e).__name__
-        return {"errno": -2, "error": f"Transport error resolving session tokens: {err_msg}"}
+        return {"errno": -2, "error": f"Transport error resolving session tokens: {err_msg}", "timings": timings}
+    _mark("tokens", t_step)
 
     try:
         surl = parse_surl(link)
     except ValueError as e:
         if link.startswith("http://") or link.startswith("https://"):
             try:
+                t_step = time.perf_counter()
                 unshortened = await unshorten_url(link)
                 surl = parse_surl(unshortened)
+                _mark("unshorten", t_step)
             except Exception:
-                return {"errno": -3, "error": f"Invalid share link: {e}"}
+                return {"errno": -3, "error": f"Invalid share link: {e}", "timings": timings}
         else:
-            return {"errno": -3, "error": f"Invalid share link: {e}"}
+            return {"errno": -3, "error": f"Invalid share link: {e}", "timings": timings}
 
-    # Build candidate host list: prioritize input URL domain, then mirror fallbacks
-    share_url = link if "://" in link else f"https://{link}"
-    parsed_req = urllib.parse.urlparse(share_url)
-    candidate_hosts = []
-    if parsed_req.netloc and not any(h in parsed_req.netloc for h in ("localhost", "127.0.0.1")):
-        candidate_hosts.append(f"{parsed_req.scheme or 'https'}://{parsed_req.netloc}")
-    for h in (
-        BASE_PUBLIC,
-        "https://1024terabox.com",
-        "https://www.1024tera.com",
-        "https://terabox.app",
-        "https://freeterabox.com",
-        "https://www.terabox.club",
-        "https://terasharelink.com",
-        BASE_API,
-    ):
-        if h not in candidate_hosts:
-            candidate_hosts.append(h)
+    candidate_hosts = _share_list_hosts(link)
 
     # TeraBox API shorturl variants: canonical vs alternate leading-1 variant
     surl_variants = [surl, f"1{surl}" if not surl.startswith("1") else surl[1:]]
+    # Prefer the form that matches the input URL's leading-1 style first.
+    if "://" in link and "/s/1" in link and not surl.startswith("1"):
+        surl_variants = [f"1{surl}", surl]
     share_data = {}
     winning_surl = surl
     last_err = None
+    list_attempts = 0
 
+    t_step = time.perf_counter()
     for host in candidate_hosts:
         for s_candidate in surl_variants:
+            list_attempts += 1
             list_url = (
                 f"{host}/share/list"
                 f"?app_id=250528&shorturl={s_candidate}&root=1&order=name&desc=0&showempty=0&web=1&page=1&num=100"
             )
             try:
-                r = await get_session().get(list_url, timeout=15.0, follow_redirects=True)
+                r = await get_session().get(list_url, timeout=10.0, follow_redirects=True)
                 data = r.json()
                 if data.get("errno") == 0:
                     share_data = data
@@ -975,18 +1025,23 @@ async def _resolve_link(link, action="d", wait_for_transcoding=False, quality=No
                 last_err = exc
         if share_data.get("errno") == 0:
             break
+    _mark("share_list", t_step)
+    timings["share_list_attempts"] = list_attempts
 
     if share_data.get("errno") != 0:
         if not share_data and last_err:
-            return {"errno": -2, "error": f"Failed to query share list: {last_err}"}
+            return {"errno": -2, "error": f"Failed to query share list: {last_err}", "timings": timings}
         return {
             "errno": share_data.get("errno", -1),
-            "error": f"Share link is invalid or expired (errno={share_data.get('errno')}, msg={share_data.get('errmsg', 'none')}, request_id={share_data.get('request_id', 'none')})."
+            "error": f"Share link is invalid or expired (errno={share_data.get('errno')}, msg={share_data.get('errmsg', 'none')}, request_id={share_data.get('request_id', 'none')}).",
+            "timings": timings,
         }
 
     surl = winning_surl
 
+    t_step = time.perf_counter()
     share_session = await resolve_share_session(surl, link)
+    _mark("share_session", t_step)
 
     title = share_data.get("title", "Untitled Shared Content")
     share_id = share_data.get("share_id")
@@ -996,10 +1051,12 @@ async def _resolve_link(link, action="d", wait_for_transcoding=False, quality=No
     # Pre-fetch list of existing files in ROOT_PATH to prevent duplication
     existing_files = {}
     if action != "l":
+        t_step = time.perf_counter()
         encoded_dir = urllib.parse.quote(ROOT_PATH)
         try:
             r_list = await get_session().get(
-                f"{BASE_API}/api/list?{qp()}&dir={encoded_dir}&order=time&desc=1&showempty=0&page=1&num=1000&bdstoken={bdstoken}"
+                f"{BASE_API}/api/list?{qp()}&dir={encoded_dir}&order=time&desc=1&showempty=0&page=1&num=1000&bdstoken={bdstoken}",
+                timeout=12.0,
             )
             list_res = r_list.json()
             if list_res.get("errno") == 0:
@@ -1013,9 +1070,11 @@ async def _resolve_link(link, action="d", wait_for_transcoding=False, quality=No
                     }
         except Exception as e:
             logger.warning("Failed to list existing account files: %s", e)
+        _mark("cloudvids_list", t_step)
 
     # Transfer requests mutate the same account/session. Serialising them
     # avoids triggering TeraBox verification when a shared folder is large.
+    t_step = time.perf_counter()
     results = []
     for item in files_list:
         results.append(await _process_single_file_metadata(
@@ -1029,10 +1088,16 @@ async def _resolve_link(link, action="d", wait_for_transcoding=False, quality=No
             bdstoken,
             quality
         ))
+    _mark("files", t_step)
+    timings["files_count"] = len(files_list)
+    timings["transfer_skipped"] = sum(
+        1 for r in results if r.get("transfer_status") == "skipped_existing"
+    )
 
     # Batch resolve direct download links (dlink) via filemetas
     # We only query filemetas for successful files (valid fs_id, no error) and when action is not list-only
     if action != "l":
+        t_step = time.perf_counter()
         fs_ids_to_resolve = [r["fs_id"] for r in results if r.get("fs_id") and not r.get("error")]
         
         if fs_ids_to_resolve:
@@ -1095,16 +1160,23 @@ async def _resolve_link(link, action="d", wait_for_transcoding=False, quality=No
                 except Exception:
                     pass
             
-            locate_tasks = [upgrade_with_locate(r) for r in results if r.get("path")]
-            if locate_tasks:
-                await asyncio.gather(*locate_tasks)
+            # Skip locate CDN upgrade on stream-only resolves — filemetas dlink is enough
+            # and locate adds a full extra RTT per file.
+            if action in ("d", "both"):
+                locate_tasks = [upgrade_with_locate(r) for r in results if r.get("path")]
+                if locate_tasks:
+                    await asyncio.gather(*locate_tasks)
+        _mark("filemetas", t_step)
 
+    logger.info("[Resolve] timings=%s title=%r", timings, title)
     return {
         "errno": 0,
         "title": title,
         "share_id": share_id,
         "uk": uk,
-        "files": results
+        "surl": surl,
+        "files": results,
+        "timings": timings,
     }
 
 async def download_file(dlink, filename):

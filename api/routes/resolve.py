@@ -313,6 +313,8 @@ def format_resolved_response(request: Request | None, res: dict, link: str) -> t
         "uk": res.get("uk"),
         "files": [],
     }
+    if isinstance(res.get("timings"), dict):
+        response_data["timings"] = res["timings"]
 
     try:
         surl = parse_surl(link)

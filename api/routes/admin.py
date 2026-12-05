@@ -229,7 +229,7 @@ async def test_all_proxies(request: Request):
                 r = await client.get("https://dm.1024terabox.com/main", follow_redirects=True)
                 lat = round((time.time() - t0) * 1000, 1)
                 if r.status_code == 200:
-                    proxy_manager.mark_success(raw_url)
+                    proxy_manager.mark_success(raw_url, latency_ms=lat)
                     return {"url": masked, "status": "healthy", "latency_ms": lat, "http_status": 200}
                 elif r.status_code in (402, 407):
                     proxy_manager.mark_failure(raw_url, reason=f"HTTP {r.status_code} proxy authentication failure")
@@ -924,11 +924,13 @@ async def _cron_check_proxy_health(*, probe: bool = False) -> dict:
         proxies = proxy_manager.get_proxy_urls()
 
         async def _probe(raw_url: str):
+            t0 = time.time()
             try:
                 async with httpx.AsyncClient(timeout=8.0, proxy=raw_url) as client:
                     r = await client.get("https://dm.1024terabox.com/main", follow_redirects=True)
+                    lat = (time.time() - t0) * 1000.0
                     if r.status_code == 200:
-                        proxy_manager.mark_success(raw_url)
+                        proxy_manager.mark_success(raw_url, latency_ms=lat)
                         return True
                     if r.status_code in (402, 407):
                         proxy_manager.mark_failure(
