@@ -451,13 +451,14 @@ async def _wait_for_resolution(key: str, check_cache_fn, timeout: float = 30):
 # ─── Background quality pre-warmer ───────────────────────────────────
 
 async def _prewarm_quality_cache(link: str, res: dict):
-    """Probe qualities with proxy failover and seed surl/fs_id manifest cache."""
+    """Probe qualities, seed master cache, and warm 360p media + first segment."""
     try:
         from api.config import MANIFEST_CACHE_TTL_SECONDS
         from api.routes.stream import (
             _probe_qualities,
             _put_manifest_cache,
             remember_stream_file,
+            warm_media_playlists,
         )
 
         surl = res.get("surl") or parse_surl(link)
@@ -465,32 +466,38 @@ async def _prewarm_quality_cache(link: str, res: dict):
             filename = f.get("filename", "")
             if not (filename and filename.lower().endswith(VIDEO_EXTS)):
                 continue
-            if cache.get(link, f"qualities:{file_index}", False):
-                continue
 
             remember_stream_file(surl, f)
-            ready = await _probe_qualities(f, early_return=False)
+            ready = cache.get(link, f"qualities:{file_index}", False)
             if not ready:
-                continue
+                ready = await _probe_qualities(f, early_return=False)
+                if not ready:
+                    continue
 
-            import json
-            key = cache.make_key(link, f"qualities:{file_index}", False)
-            ttl = MANIFEST_CACHE_TTL_SECONDS
-            if redis_client:
-                try:
-                    redis_client.set(f"cache:response:{key}", json.dumps(ready), ex=ttl)
-                except Exception as exc:
-                    logger.warning("[PreWarm] Redis save error: %s", exc)
-            else:
-                cache.put(link, f"qualities:{file_index}", False, ready)
+                import json
+                key = cache.make_key(link, f"qualities:{file_index}", False)
+                ttl = MANIFEST_CACHE_TTL_SECONDS
+                if redis_client:
+                    try:
+                        redis_client.set(f"cache:response:{key}", json.dumps(ready), ex=ttl)
+                    except Exception as exc:
+                        logger.warning("[PreWarm] Redis save error: %s", exc)
+                else:
+                    cache.put(link, f"qualities:{file_index}", False, ready)
 
-            fs_id = str(f.get("original_fs_id") or f.get("fs_id") or "")
-            _put_manifest_cache(surl, fs_id, "master", ready, ttl)
-            logger.info(
-                "[PreWarm] Cached qualities for file %d: %s",
-                file_index,
-                list(ready.keys()),
-            )
+                fs_id = str(f.get("original_fs_id") or f.get("fs_id") or "")
+                _put_manifest_cache(surl, fs_id, "master", ready, ttl)
+                logger.info(
+                    "[PreWarm] Cached qualities for file %d: %s",
+                    file_index,
+                    list(ready.keys()),
+                )
+
+            # Also cache the low-tier media playlist text + first segment bytes.
+            try:
+                await warm_media_playlists(f, surl, ready)
+            except Exception as warm_exc:
+                logger.warning("[PreWarm] Media playlist warm failed: %s", warm_exc)
     except Exception as exc:
         logger.error("[PreWarm] Background quality pre-warm failed: %s", exc)
 

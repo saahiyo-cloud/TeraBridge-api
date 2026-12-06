@@ -165,6 +165,11 @@ OUTBOUND_PROXY = (
 )
 PROXY_DOWNLOADS = os.environ.get("PROXY_DOWNLOADS", "false").lower() in ("true", "1", "yes")
 
+# Optional CMAF/MAP healing for true fMP4 ladders. Default OFF — Terabox hybcloud
+# segments are standalone MP4 clips; players need per-segment DISCONTINUITY
+# (see _rewrite_m3u8), not INDEPENDENT-SEGMENTS / fake VERSION bumps.
+FMP4_NORMALIZE = os.environ.get("FMP4_NORMALIZE", "false").lower() in ("true", "1", "yes")
+
 # ─── Allowed outbound stream hosts (SSRF allowlist) ───────────────────
 ALLOWED_STREAM_SUFFIXES = (
     ".1024terabox.com", ".terabox.com", ".teraboxapp.com", ".terabox.app", ".baidu.com",

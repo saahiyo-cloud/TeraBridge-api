@@ -10,6 +10,7 @@ Routes:
 import asyncio
 import json
 import logging
+import re
 import time
 import urllib.parse
 
@@ -38,11 +39,12 @@ router = APIRouter()
 # ── Shared proxy client (injected from index.py at startup) ───────────
 _proxy_client: httpx.AsyncClient | None = None
 
+# Probe low tiers first so early_return can ship a small start ladder.
 QUALITIES_MAP = {
-    "1080p": "M3U8_AUTO_1080",
-    "720p":  "M3U8_AUTO_720",
-    "480p":  "M3U8_AUTO_480",
     "360p":  "M3U8_AUTO_360",
+    "480p":  "M3U8_AUTO_480",
+    "720p":  "M3U8_AUTO_720",
+    "1080p": "M3U8_AUTO_1080",
 }
 
 # In-process fallback when Redis is unavailable.
@@ -72,13 +74,18 @@ def _get_active_client() -> httpx.AsyncClient:
 async def stream_manifest(request: Request):
     ip = client_ip(request)
 
-    # 1. Rate limit (master API key uses a separate higher bucket)
-    allowed, limit, bucket = await rate_limiter.allow_request_async(request, ip)
+    # 1. Rate limit — HLS playlists are high-frequency (per-quality + ABR).
+    # Signed playlists have no API-key header, so the general IP RPM (30)
+    # falsely 429s mid-playback. Use the media bucket like segments.
+    allowed, limit, bucket = await rate_limiter.allow_media_async(request, ip)
     if not allowed:
         return JSONResponse(
             {"status": "error", "message": "Rate limit exceeded. Try again shortly."},
             status_code=429,
-            headers=rate_limiter.get_headers(bucket, max_override=limit, is_blocked=True),
+            headers={
+                **rate_limiter.get_headers(bucket, max_override=limit, is_blocked=True),
+                "Retry-After": "2",
+            },
         )
 
     # 2. Check auth failure lockout
@@ -208,6 +215,13 @@ async def stream_manifest(request: Request):
                     _put_manifest_cache(surl, resolved_fs, "master", ready, ttl)
                     if cache_id != resolved_fs:
                         _put_manifest_cache(surl, cache_id, "master", ready, ttl)
+                    # Background: cache 360p media playlist + first segment.
+                    try:
+                        asyncio.create_task(
+                            warm_media_playlists(matching_file, surl, ready)
+                        )
+                    except Exception:
+                        pass
 
                 ready_qualities = await _probe_qualities(
                     matching_file,
@@ -237,7 +251,10 @@ async def stream_manifest(request: Request):
         if not bypass_cache:
             cached_m3u8 = _get_manifest_cache(surl, cache_id, quality)
             if isinstance(cached_m3u8, str) and cached_m3u8.startswith("#EXTM3U"):
-                return _rewrite_m3u8(request, cached_m3u8)
+                # Optional MAP heal only when FMP4_NORMALIZE=true; rewrite always
+                # restores per-segment DISCONTINUITY for hybcloud MP4 clips.
+                normalized = await _normalize_fmp4_playlist(cached_m3u8)
+                return _rewrite_m3u8(request, normalized)
 
         matching_file, _src = _lookup_matching_file(
             link, surl, fs_id, file_index, wait_for_transcoding
@@ -263,11 +280,9 @@ async def stream_manifest(request: Request):
 
         remember_stream_file(surl, matching_file)
 
-        if matching_file.get("stream_m3u8"):
-            m3u8_text = matching_file["stream_m3u8"]
-            _put_manifest_cache(surl, cache_id, quality, m3u8_text, MANIFEST_CACHE_TTL_SECONDS)
-            return _rewrite_m3u8(request, m3u8_text)
-
+        # Never reuse a single cached stream_m3u8 for every quality rung —
+        # resolve often stores the highest-tier playlist on the file object,
+        # which poisons ABR when served as 360p/480p.
         return await _fetch_quality_playlist(request, matching_file, quality, qtype, surl=surl)
 
     except Exception as exc:
@@ -280,8 +295,9 @@ async def stream_manifest(request: Request):
 
 # ─── /api/stream/segment ─────────────────────────────────────────────
 
-@router.api_route("/api/stream/segment",    methods=["GET", "OPTIONS"])
+@router.api_route("/api/stream/segment", methods=["GET", "OPTIONS"])
 @router.api_route("/api/stream/segment.ts", methods=["GET", "OPTIONS"])
+@router.api_route("/api/stream/segment.mp4", methods=["GET", "OPTIONS"])
 async def stream_segment(request: Request):
     ip = client_ip(request)
 
@@ -348,6 +364,9 @@ async def stream_segment(request: Request):
             "Access-Control-Allow-Origin":  "*",
             "Access-Control-Allow-Headers": "*",
             "Access-Control-Allow-Methods": "GET, OPTIONS",
+            # Browser-cacheable: signed segment URLs are time-limited; short TTL
+            # still cuts repeat fetches during the first buffer window.
+            "Cache-Control": "public, max-age=120, stale-while-revalidate=60",
         })
 
         async def generate():
@@ -369,7 +388,9 @@ async def stream_segment(request: Request):
 
 # ─── Helpers ─────────────────────────────────────────────────────────
 
-_QUALITY_RANK = {"1080p": 0, "720p": 1, "480p": 2, "360p": 3}
+# Lower number = preferred for cold start (small segments first).
+_QUALITY_RANK = {"360p": 0, "480p": 1, "720p": 2, "1080p": 3}
+_FAST_START_QUALITIES = frozenset({"360p", "480p"})
 
 
 def _pick_file(files: list, fs_id: str, file_index: int) -> dict | None:
@@ -663,10 +684,15 @@ async def _probe_qualities(
                 newly.append((qn, data))
                 ready[qn] = data
         if early_return and newly:
+            # Prefer returning once a low tier is ready so players start on
+            # small segments. If only 720/1080 finished first, keep waiting.
+            has_fast = any(q in _FAST_START_QUALITIES for q in ready)
+            if not has_fast and pending:
+                continue
             newly.sort(key=lambda item: _QUALITY_RANK.get(item[0], 99))
             logger.info(
                 "[Manifest] Early master with qualities=%s (background=%d)",
-                [q for q, _ in newly],
+                sorted(ready.keys(), key=lambda q: _QUALITY_RANK.get(q, 99)),
                 len(pending),
             )
             snapshot = dict(ready)
@@ -693,14 +719,185 @@ def _save_qualities_to_cache(link: str, file_index: int, ready: dict, ttl: int):
         cache.put(link, f"qualities:{file_index}", False, ready)
 
 
+_URI_ATTR_RE = re.compile(r'(URI=")([^"]+)(")', re.IGNORECASE)
+
+
+def _playlist_response_headers(*, max_age: int = 45) -> dict:
+    return {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "*",
+        "Access-Control-Allow-Methods": "GET, OPTIONS",
+        "Cache-Control": f"public, max-age={max_age}, stale-while-revalidate=30",
+    }
+
+
+def _proxy_segment_url(request: Request, cdn_url: str) -> str:
+    """Rewrite a CDN media/init URL onto the CORS-safe segment proxy."""
+    from api.config import REDIRECT_SEGMENTS
+
+    if REDIRECT_SEGMENTS:
+        # CDN edges usually omit CORS — browser HLS.js fails. Keep for non-browser.
+        return cdn_url
+    signed = make_signed_params(request, cdn_url, "", "", kind="segment")
+    return (
+        f"/api/stream/segment.ts"
+        f"?url={urllib.parse.quote(cdn_url, safe='')}&{signed}"
+    )
+
+
+def _ensure_hls_version(m3u8_text: str, minimum: int = 7) -> str:
+    lines = m3u8_text.splitlines()
+    out = []
+    saw_version = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("#EXT-X-VERSION:"):
+            saw_version = True
+            try:
+                ver = int(stripped.split(":", 1)[1].strip())
+            except ValueError:
+                ver = 0
+            if ver < minimum:
+                out.append(f"#EXT-X-VERSION:{minimum}")
+            else:
+                out.append(stripped)
+        else:
+            out.append(line if line.strip() else line)
+    if not saw_version:
+        # Insert after #EXTM3U
+        inserted = False
+        rebuilt = []
+        for line in out:
+            rebuilt.append(line)
+            if not inserted and line.strip() == "#EXTM3U":
+                rebuilt.append(f"#EXT-X-VERSION:{minimum}")
+                inserted = True
+        if not inserted:
+            rebuilt.insert(0, f"#EXT-X-VERSION:{minimum}")
+            rebuilt.insert(0, "#EXTM3U")
+        return "\n".join(rebuilt)
+    return "\n".join(out)
+
+
+def _first_media_url(m3u8_text: str) -> str | None:
+    for line in m3u8_text.splitlines():
+        s = line.strip()
+        if s.startswith("http://") or s.startswith("https://"):
+            return s
+    return None
+
+
+def _bytes_look_like_fmp4(data: bytes) -> bool:
+    if len(data) < 8:
+        return False
+    if data[0] == 0x47:  # MPEG-TS sync
+        return False
+    if data[4:8] == b"ftyp" or data[0:4] == b"ftyp":
+        return True
+    # Partial box scan for moof/moov in the first probe window
+    return b"moof" in data or b"moov" in data or b"ftyp" in data
+
+
+async def _probe_is_fmp4(cdn_url: str) -> bool:
+    from downloader import COOKIES_DICT
+
+    client = _get_active_client()
+    try:
+        r = await client.get(
+            cdn_url,
+            headers={
+                "User-Agent": UA,
+                "Referer": "https://dm.1024terabox.com/",
+                "Range": "bytes=0-63",
+            },
+            cookies=COOKIES_DICT,
+            timeout=httpx.Timeout(8.0, connect=3.0),
+        )
+        return _bytes_look_like_fmp4(r.content[:64])
+    except Exception as exc:
+        logger.warning("[Stream] fMP4 probe failed: %s", exc)
+        return False
+
+
+def _ensure_independent_segments(m3u8_text: str) -> str:
+    lines = m3u8_text.splitlines()
+    if any(line.strip().startswith("#EXT-X-INDEPENDENT-SEGMENTS") for line in lines):
+        return m3u8_text
+    out: list[str] = []
+    placed = False
+    for line in lines:
+        out.append(line)
+        if not placed and line.strip() == "#EXTM3U":
+            out.append("#EXT-X-INDEPENDENT-SEGMENTS")
+            placed = True
+    if not placed:
+        out.insert(0, "#EXT-X-INDEPENDENT-SEGMENTS")
+        out.insert(0, "#EXTM3U")
+    return "\n".join(out)
+
+
+async def _normalize_fmp4_playlist(m3u8_text: str) -> str:
+    """Make TeraBox fMP4 ladders playable under HLS.js without progressive fallback.
+
+    Upstream often already has a real ``#EXT-X-MAP`` (CMAF init) — keep it and
+    only bump the version so URI rewriting stays valid.
+
+    When segments are *independent* fMP4 chunks (each starts with ``ftyp``) and
+    there is no MAP, do **not** fake a MAP from the first media URL — that
+    duplicates init+media and triggers ``fragParsingError``. Mark
+    ``#EXT-X-INDEPENDENT-SEGMENTS`` instead and let HLS.js MP4 passthrough work.
+    """
+    from api.config import FMP4_NORMALIZE
+
+    if not FMP4_NORMALIZE or not m3u8_text:
+        return m3u8_text
+
+    lines = m3u8_text.splitlines()
+    map_uris = []
+    for line in lines:
+        s = line.strip()
+        if s.startswith("#EXT-X-MAP:") and 'URI="' in s:
+            map_uris.append(s.split('URI="', 1)[1].split('"', 1)[0])
+
+    first_url = _first_media_url(m3u8_text)
+
+    # Heal older bad injects: MAP URI == first media URL means the media segment
+    # was wrongly reused as CMAF init → strip MAP, mark independent instead.
+    if map_uris and first_url and any(u == first_url for u in map_uris):
+        logger.info("[Stream] Stripping self-referential EXT-X-MAP (independent fMP4)")
+        cleaned = [
+            ln for ln in lines
+            if not ln.strip().startswith("#EXT-X-MAP:")
+        ]
+        return _ensure_hls_version(
+            _ensure_independent_segments("\n".join(cleaned)),
+            7,
+        )
+
+    if map_uris:
+        return _ensure_hls_version(m3u8_text, 7)
+
+    if not first_url:
+        return m3u8_text
+
+    if not await _probe_is_fmp4(first_url):
+        return m3u8_text
+
+    logger.info(
+        "[Stream] fMP4 without MAP — tagging INDEPENDENT-SEGMENTS (init=%s…)",
+        first_url[:64],
+    )
+    return _ensure_hls_version(_ensure_independent_segments(m3u8_text), 7)
+
+
 def _build_master_playlist(request: Request, surl: str, ready_qualities: dict, link: str = "") -> Response:
-    base_url = request_base_url(request)
     playlist = ["#EXTM3U", "#EXT-X-VERSION:3"]
+    # Low → high so HLS startLevel 0 / first variant is the cheapest cold start.
     quality_meta = [
-        ("1080p", "4000000", "1920x1080"),
-        ("720p",  "2500000", "1280x720"),
-        ("480p",  "1200000", "854x480"),
         ("360p",  "600000",  "640x360"),
+        ("480p",  "1200000", "854x480"),
+        ("720p",  "2500000", "1280x720"),
+        ("1080p", "4000000", "1920x1080"),
     ]
     encoded_link = urllib.parse.quote(link) if link else ""
     link_param = f"&url={encoded_link}" if encoded_link else ""
@@ -708,8 +905,9 @@ def _build_master_playlist(request: Request, surl: str, ready_qualities: dict, l
         if qname in ready_qualities:
             q_fs_id = ready_qualities[qname]["fs_id"]
             signed = make_signed_params(request, surl, q_fs_id, "manifest", kind="manifest")
+            # Root-relative keeps the playlist compact; HLS resolves against API host.
             stream_url = (
-                f"{base_url}/api/stream/playlist.m3u8"
+                f"/api/stream/playlist.m3u8"
                 f"?surl={surl}&fs_id={q_fs_id}&quality={qname}{link_param}&{signed}"
             )
             playlist.append(f"#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={res_str}")
@@ -717,54 +915,160 @@ def _build_master_playlist(request: Request, surl: str, ready_qualities: dict, l
     return Response(
         content="\n".join(playlist),
         media_type="application/x-mpegURL",
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "*",
-            "Access-Control-Allow-Methods": "GET, OPTIONS",
-        },
+        headers=_playlist_response_headers(max_age=45),
     )
 
 
 def _rewrite_m3u8(request: Request, m3u8_text: str) -> Response:
-    from api.config import REDIRECT_SEGMENTS
-    base_url = request_base_url(request)
+    """Proxy CDN URLs and mark each standalone MP4 chunk discontinuous.
+
+    Terabox hybcloud segments are independent unfragmented MP4 clips (ftyp…),
+    not contiguous MPEG-TS/CMAF. HLS players need #EXT-X-DISCONTINUITY before
+    each #EXTINF so the decoder resets timestamps — without that, playback
+    stutters / desyncs even though segments return 200.
+    """
     rewritten = []
     has_discontinuity = False
+    saw_map = False
     for line in m3u8_text.splitlines():
         line = line.strip()
         if not line:
             continue
+
+        # Drop tags invented by earlier FMP4_NORMALIZE cache entries — they fight
+        # the discontinuity model used by ExoPlayer / our demo APK.
+        if line.startswith("#EXT-X-INDEPENDENT-SEGMENTS"):
+            continue
+        if line.startswith("#EXT-X-VERSION:"):
+            try:
+                ver = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                ver = 0
+            # Keep real upstream versions; strip our forced v7-only injects later
+            # if MAP is absent (standalone MP4 path does not need HLS v7).
+            if ver >= 7 and "#EXT-X-MAP:" not in m3u8_text:
+                continue
+            rewritten.append(line)
+            continue
+
+        # Proxy URI="https://…" inside #EXT-X-MAP / KEY / etc.
+        if line.startswith("#") and "URI=" in line.upper():
+            def _rewrite_uri(match: re.Match) -> str:
+                uri = match.group(2)
+                if uri.startswith("http://") or uri.startswith("https://"):
+                    return f"{match.group(1)}{_proxy_segment_url(request, uri)}{match.group(3)}"
+                return match.group(0)
+
+            line = _URI_ATTR_RE.sub(_rewrite_uri, line)
+            if line.startswith("#EXT-X-MAP:"):
+                saw_map = True
+            rewritten.append(line)
+            continue
+
         if line.startswith("#EXT-X-DISCONTINUITY"):
             has_discontinuity = True
             rewritten.append(line)
         elif line.startswith("#EXTINF:"):
-            # Ensure each standalone chunk is marked as discontinuous so HLS players reset timeline
             if not has_discontinuity:
                 rewritten.append("#EXT-X-DISCONTINUITY")
             has_discontinuity = False
             rewritten.append(line)
         elif line.startswith("http://") or line.startswith("https://"):
             has_discontinuity = False
-            if REDIRECT_SEGMENTS:
-                # Direct CDN streaming: Zero server hops, zero 307 redirect latency.
-                # Video chunks are downloaded directly at full line speed from the CDN edge.
-                rewritten.append(line)
-            else:
-                signed = make_signed_params(request, line, "", "", kind="segment")
-                proxy_seg = f"{base_url}/api/stream/segment.ts?url={urllib.parse.quote(line, safe='')}&{signed}"
-                rewritten.append(proxy_seg)
+            rewritten.append(_proxy_segment_url(request, line))
         else:
             rewritten.append(line)
 
+    body = "\n".join(rewritten)
+    if saw_map:
+        body = _ensure_hls_version(body, 7)
+
     return Response(
-        content="\n".join(rewritten),
+        content=body,
         media_type="application/x-mpegURL",
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "*",
-            "Access-Control-Allow-Methods": "GET, OPTIONS",
-        },
+        headers=_playlist_response_headers(max_age=45),
     )
+
+
+async def _fetch_raw_quality_m3u8(matching_file: dict, quality: str, qtype: str) -> str | None:
+    """Fetch upstream media playlist text for a quality (no rewrite)."""
+    import downloader as dl
+
+    filename = matching_file.get("filename", "")
+    my_file_path = dl.ROOT_PATH.rstrip("/") + "/" + filename
+    encoded_path = urllib.parse.quote(my_file_path)
+    url = (
+        f"{dl.BASE_API}/api/streaming?{dl.qp()}&path={encoded_path}&type={qtype}"
+        f"&bdstoken={dl.BDSTOKEN}&isplayer=1&check_blue=1&clienttype=1&resolution={quality}"
+    )
+    try:
+        sr = await _proxy_get_with_failover(url)
+    except Exception as exc:
+        logger.warning("[Stream] Quality playlist fetch failed (%s): %s", quality, exc)
+        return None
+    if sr.status_code != 200 or "#EXTM3U" not in sr.text:
+        logger.warning(
+            "[Stream] Quality playlist bad response (%s status=%s)",
+            quality,
+            getattr(sr, "status_code", "?"),
+        )
+        return None
+    return sr.text
+
+
+async def _warm_first_segment(cdn_url: str) -> None:
+    """Touch the first CDN segment so cookies/TCP are hot before the player asks."""
+    from downloader import COOKIES_DICT
+
+    client = _get_active_client()
+    try:
+        await client.get(
+            cdn_url,
+            headers={
+                "User-Agent": UA,
+                "Referer": "https://dm.1024terabox.com/",
+                "Range": "bytes=0-65535",
+            },
+            cookies=COOKIES_DICT,
+            timeout=httpx.Timeout(12.0, connect=4.0),
+        )
+    except Exception as exc:
+        logger.debug("[Stream] First-segment warm skipped: %s", exc)
+
+
+async def warm_media_playlists(
+    matching_file: dict,
+    surl: str,
+    ready_qualities: dict | None = None,
+) -> None:
+    """Cache 360p/480p media playlists and warm the first segment (background)."""
+    fs_id = str(matching_file.get("original_fs_id") or matching_file.get("fs_id") or "")
+    if not fs_id:
+        return
+    targets = []
+    for q in ("360p", "480p"):
+        if ready_qualities is not None and q not in ready_qualities:
+            continue
+        qtype = QUALITIES_MAP.get(q)
+        if qtype:
+            targets.append((q, qtype))
+    for quality, qtype in targets:
+        cached = _get_manifest_cache(surl, fs_id, quality)
+        if isinstance(cached, str) and cached.startswith("#EXTM3U"):
+            m3u8_text = cached
+        else:
+            m3u8_text = await _fetch_raw_quality_m3u8(matching_file, quality, qtype)
+            if not m3u8_text:
+                continue
+            m3u8_text = await _normalize_fmp4_playlist(m3u8_text)
+            _put_manifest_cache(surl, fs_id, quality, m3u8_text, MANIFEST_CACHE_TTL_SECONDS)
+            logger.info("[PreWarm] Cached %s media playlist (surl=%s)", quality, surl)
+
+        if quality == "360p" or (quality == "480p" and "360p" not in (ready_qualities or {})):
+            first = _first_media_url(m3u8_text)
+            if first:
+                await _warm_first_segment(first)
+            break  # one first-segment warm is enough
 
 
 async def _fetch_quality_playlist(
@@ -774,31 +1078,14 @@ async def _fetch_quality_playlist(
     qtype: str,
     surl: str = "",
 ) -> Response:
-    import downloader as dl
-
-    filename = matching_file.get("filename", "")
-    my_file_path = dl.ROOT_PATH.rstrip("/") + "/" + filename
-    encoded_path = urllib.parse.quote(my_file_path)
-
-    url = (
-        f"{dl.BASE_API}/api/streaming?{dl.qp()}&path={encoded_path}&type={qtype}"
-        f"&bdstoken={dl.BDSTOKEN}&isplayer=1&check_blue=1&clienttype=1&resolution={quality}"
-    )
-    try:
-        sr = await _proxy_get_with_failover(url)
-    except Exception as exc:
-        logger.exception("Quality playlist fetch failed: %s", exc)
+    m3u8_text = await _fetch_raw_quality_m3u8(matching_file, quality, qtype)
+    if not m3u8_text:
         return JSONResponse(
             {"status": "error", "message": "Failed to retrieve stream after proxy failover."},
             status_code=502,
         )
 
-    if sr.status_code != 200 or "#EXTM3U" not in sr.text:
-        return JSONResponse(
-            {"status": "error", "message": f"Failed to retrieve stream (status={sr.status_code})"},
-            status_code=500,
-        )
-
+    m3u8_text = await _normalize_fmp4_playlist(m3u8_text)
     fs_id = str(matching_file.get("original_fs_id") or matching_file.get("fs_id") or "")
-    _put_manifest_cache(surl, fs_id, quality, sr.text, MANIFEST_CACHE_TTL_SECONDS)
-    return _rewrite_m3u8(request, sr.text)
+    _put_manifest_cache(surl, fs_id, quality, m3u8_text, MANIFEST_CACHE_TTL_SECONDS)
+    return _rewrite_m3u8(request, m3u8_text)

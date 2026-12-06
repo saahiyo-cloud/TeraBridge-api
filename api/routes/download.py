@@ -239,15 +239,23 @@ async def download_file_route(request: Request):
                 start, end, status_code = 0, file_size - 1, 200
 
             content_len = end - start + 1
+            is_video = filename.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".m4v"))
+            # Range requests from <video> need a playable MIME; forced attachment
+            # breaks progressive playback on some mobile browsers.
+            content_type = "video/mp4" if (range_header and is_video) else "application/octet-stream"
             resp_headers = {
                 "Content-Length":       str(content_len),
-                "Content-Type":         "application/octet-stream",
+                "Content-Type":         content_type,
                 "Accept-Ranges":        "bytes",
-                "Content-Disposition":  f"attachment; filename*=UTF-8''{quoted_filename}",
                 "Access-Control-Allow-Origin":  "*",
                 "Access-Control-Allow-Headers": "*",
                 "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Cache-Control":        "private, max-age=120",
             }
+            if not range_header:
+                resp_headers["Content-Disposition"] = (
+                    f"attachment; filename*=UTF-8''{quoted_filename}"
+                )
             if status_code == 206:
                 resp_headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
 
@@ -286,13 +294,20 @@ async def download_file_route(request: Request):
         for key in ("Content-Length", "Content-Type", "Content-Range", "Accept-Ranges"):
             if key in req.headers:
                 resp_headers[key] = req.headers[key]
-        if "Content-Type" not in resp_headers:
+        is_video = filename.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".m4v"))
+        if range_header and is_video:
+            resp_headers["Content-Type"] = "video/mp4"
+        elif "Content-Type" not in resp_headers:
             resp_headers["Content-Type"] = "application/octet-stream"
-        resp_headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quoted_filename}"
+        if not range_header:
+            resp_headers["Content-Disposition"] = (
+                f"attachment; filename*=UTF-8''{quoted_filename}"
+            )
         resp_headers.update({
             "Access-Control-Allow-Origin":  "*",
             "Access-Control-Allow-Headers": "*",
             "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Cache-Control": "private, max-age=120",
         })
 
         async def generate():
