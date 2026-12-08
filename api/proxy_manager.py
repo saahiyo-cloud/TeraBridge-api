@@ -440,7 +440,33 @@ class ProxyPoolManager:
                 entry.last_used = time.time()
                 return entry
 
-            # All proxies in cooldown: pick the one that recovers soonest
+            # All proxies in cooldown. If most failures are hard auth/billing
+            # (402/407), fall back to DIRECT — best-effort on a dead provider
+            # just turns every resolve into "Transport ... 402 Payment Required".
+            hard_auth = 0
+            for e in self._entries:
+                err = (e.last_error or "").lower()
+                if any(
+                    token in err
+                    for token in (
+                        "402",
+                        "407",
+                        "payment required",
+                        "proxy authentication",
+                        "proxyerror",
+                    )
+                ):
+                    hard_auth += 1
+            if hard_auth >= max(1, (len(self._entries) + 1) // 2):
+                logger.warning(
+                    "All %d proxies in cooldown with auth/payment failures "
+                    "(%d hard) — falling back to direct (no proxy)",
+                    len(self._entries),
+                    hard_auth,
+                )
+                return None
+
+            # Soft/transient cooldowns: pick the proxy that recovers soonest.
             entry = min(self._entries, key=lambda e: e.cooldown_until)
             entry.last_used = time.time()
             logger.warning(
@@ -462,9 +488,13 @@ class ProxyPoolManager:
         return None
 
     def get_client_for_proxy(self, proxy_url: str | None) -> httpx.AsyncClient | None:
-        """Return or create an httpx.AsyncClient configured for the given proxy URL."""
-        if not proxy_url:
-            return None
+        """Return or create an httpx.AsyncClient configured for the given proxy URL.
+
+        Pass ``proxy_url=None`` / empty to get a shared *direct* (no-proxy) client.
+        This matters when the pool is payment-dead: resolve must not fall through
+        to ``downloader.OUTBOUND_PROXY`` still pointing at a 402 gateway.
+        """
+        key = proxy_url or "__direct__"
 
         current_loop = None
         try:
@@ -472,8 +502,8 @@ class ProxyPoolManager:
         except RuntimeError:
             pass
 
-        client = self._clients.get(proxy_url)
-        loop = self._client_loops.get(proxy_url)
+        client = self._clients.get(key)
+        loop = self._client_loops.get(key)
 
         if client is None or client.is_closed or (current_loop is not None and loop != current_loop):
             # Deferred import from downloader to prevent circular startup import
@@ -491,12 +521,12 @@ class ProxyPoolManager:
                 limits=limits,
                 # Fail fast so resolve/stream can rotate to the next proxy.
                 timeout=httpx.Timeout(connect=connect_t, read=read_t, write=20.0, pool=10.0),
-                proxy=proxy_url,
-                http2=False,  # HTTP/1.1 is more robust with authenticated proxies
+                proxy=proxy_url or None,
+                http2=False if proxy_url else True,
             )
-            self._clients[proxy_url] = client
+            self._clients[key] = client
             if current_loop:
-                self._client_loops[proxy_url] = current_loop
+                self._client_loops[key] = current_loop
         else:
             # Ensure cookies are in sync
             try:
@@ -534,7 +564,9 @@ class ProxyPoolManager:
             entry = self.get_next_proxy()
             proxy_url = entry.url if entry else None
 
-        client = self.get_client_for_proxy(proxy_url) if proxy_url else None
+        # Always bind a client: proxy or direct. Leaving client=None lets
+        # downloader.get_session() reuse a stale OUTBOUND_PROXY and re-hit 402s.
+        client = self.get_client_for_proxy(proxy_url)
 
         token_client = _current_proxy_client.set(client)
         token_url = _current_proxy_url.set(proxy_url)
