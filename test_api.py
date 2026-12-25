@@ -598,7 +598,7 @@ class TestTeraBridgeAPI(unittest.TestCase):
                     pass
                 self.assertIsNone(mock_cl.call_args.kwargs.get("proxy"))
 
-            # When PROXY_DOWNLOADS is True -> proxy argument is configured proxy
+            # Even when PROXY_DOWNLOADS is True, chunks must not use the Webshare outbound proxy (per-byte billing)
             with patch("api.config.PROXY_DOWNLOADS", True), \
                  patch("downloader.get_outbound_proxy", return_value="http://proxy.test:8080"), \
                  patch("httpx.AsyncClient") as mock_cl:
@@ -610,7 +610,7 @@ class TestTeraBridgeAPI(unittest.TestCase):
                     await gen.__anext__()
                 except (StopAsyncIteration, Exception):
                     pass
-                self.assertEqual(mock_cl.call_args.kwargs.get("proxy"), "http://proxy.test:8080")
+                self.assertIsNone(mock_cl.call_args.kwargs.get("proxy"))
 
         asyncio.run(_run_test())
 

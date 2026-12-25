@@ -146,7 +146,12 @@ async def download_file_route(request: Request):
     link = request.query_params.get("url") or request.query_params.get("link") or f"https://1024terabox.com/s/{surl}"
 
     # Resolve (with cache)
-    cached_res = cache.get(link, "raw:d", False) or cache.get(link, "raw:both", False) or cache.get(link, "d", False)
+    cached_res = (
+        cache.get(link, "raw:d", False)
+        or cache.get(link, "raw:s", False)
+        or cache.get(link, "raw:both", False)
+        or cache.get(link, "d", False)
+    )
     if not cached_res or not _find_file(cached_res.get("files", []), fs_id):
         try:
             cached_res = await resolve_link_with_retry(link, action="d")
@@ -201,7 +206,11 @@ async def download_file_route(request: Request):
         )
 
     from api.config import PROXY_DOWNLOADS
-    if not PROXY_DOWNLOADS:
+    if (
+        not PROXY_DOWNLOADS
+        or target_file.get("external_fallback")
+        or target_file.get("transfer_status") == "external_fallback"
+    ):
         return RedirectResponse(url=dlink, status_code=307)
 
     try:

@@ -12,11 +12,13 @@ Handles:
 import asyncio
 import json
 import logging
+import os
 import re
 import threading
 import time
 import urllib.parse
 
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
@@ -283,7 +285,97 @@ async def resolve_link_with_retry(
 
         break
 
+    if res.get("errno") in (400141, 400810):
+        fallback = await _resolve_via_external_fallback(link)
+        if fallback:
+            return fallback
+
     return res
+
+
+async def _resolve_via_external_fallback(link: str) -> dict | None:
+    """Temporary fallback to third-party web API when TeraBox WAF blocks our IP (400141/400810)."""
+    if os.environ.get("TERABOX_FALLBACK_API_ENABLED", "true").lower() in ("0", "false", "no", "off"):
+        return None
+    fallback_url = os.environ.get(
+        "TERABOX_FALLBACK_API_URL",
+        "https://apiwala.teradownloader.pro/web/api/terabox",
+    )
+    headers = {
+        "accept": "*/*",
+        "accept-language": "en-US,en;q=0.5",
+        "content-type": "application/json",
+        "origin": "https://teradownloader.pro",
+        "referer": "https://teradownloader.pro/",
+        "user-agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/155.0.0.0 Safari/537.36"
+        ),
+    }
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            r = await client.post(
+                fallback_url,
+                headers=headers,
+                json={"link": link, "dir_path": "", "page": 1},
+            )
+            r.raise_for_status()
+            payload = r.json()
+    except Exception as exc:
+        logger.warning("[Fallback] External resolver failed for %s: %s", link, exc)
+        return None
+
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not payload or not payload.get("success") or not isinstance(items, list) or not items:
+        logger.warning("[Fallback] External resolver returned empty/error for %s", link)
+        return None
+
+    files = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        size_bytes = int(item.get("fileSize") or 0)
+        fs_id = str(item.get("fsId") or "")
+        thumb = item.get("thumbnail")
+        stream_url = item.get("streamUrl")
+        files.append({
+            "filename": item.get("fileName") or "",
+            "size_bytes": size_bytes,
+            "size_mb": round(size_bytes / (1024 * 1024), 2),
+            "original_fs_id": fs_id,
+            "fs_id": fs_id,
+            "transfer_status": "external_fallback",
+            "dlink": item.get("downloadLink"),
+            "stream_url": stream_url,
+            "stream_ready": bool(stream_url),
+            "error": None,
+            "thumbnails": {"url1": thumb} if thumb else None,
+            "path": item.get("path") or "",
+            "is_directory": bool(item.get("isDir")),
+            "external_fallback": True,
+        })
+
+    if not files:
+        return None
+
+    try:
+        surl = parse_surl(link)
+    except ValueError:
+        surl = ""
+
+    wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    logger.info("[Fallback] Resolved %d file(s) via external API in %.1fms", len(files), wall_ms)
+    return {
+        "errno": 0,
+        "title": files[0].get("path") or files[0].get("filename"),
+        "share_id": None,
+        "uk": None,
+        "surl": surl,
+        "files": files,
+        "timings": {"wall_ms": wall_ms, "fallback": "teradownloader"},
+    }
 
 
 # ─── Config loader (deferred import to avoid circular deps) ──────────
@@ -331,7 +423,7 @@ def format_resolved_response(request: Request | None, res: dict, link: str) -> t
         if raw_thumbs and isinstance(raw_thumbs, dict):
             for k, v in raw_thumbs.items():
                 if v:
-                    if original_fs_id and surl and request:
+                    if original_fs_id and surl and request and not f.get("external_fallback"):
                         signed = make_signed_params(request, surl, original_fs_id, k, kind="thumbnail")
                         proxy_url = f"{base}/api/thumbnail?surl={surl}&fs_id={original_fs_id}&size_type={k}&{signed}"
                     else:

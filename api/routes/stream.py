@@ -10,6 +10,7 @@ Routes:
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
@@ -147,6 +148,20 @@ async def stream_manifest(request: Request):
                 ready_qualities = _get_manifest_cache(surl, cache_id, "master")
                 if not ready_qualities:
                     ready_qualities = cache.get(link, f"qualities:{file_index}", False)
+                # Pre-fingerprint / pre-height caches can't collapse duplicate or
+                # mislabeled Terabox encodes. Force a re-probe so the master stays honest.
+                if isinstance(ready_qualities, dict) and ready_qualities:
+                    if not all(
+                        isinstance(v, dict)
+                        and v.get("fingerprint")
+                        and int(v.get("height") or 0) > 0
+                        for v in ready_qualities.values()
+                    ):
+                        logger.info(
+                            "[Manifest] Ignoring stale qualities cache without fingerprints/height (surl=%s)",
+                            surl,
+                        )
+                        ready_qualities = None
 
             if not ready_qualities:
                 matching_file, resolve_source = _lookup_matching_file(
@@ -185,6 +200,33 @@ async def stream_manifest(request: Request):
                         {"status": "error", "message": "No streamable video files found."},
                         status_code=404,
                     )
+
+                if (
+                    matching_file.get("external_fallback")
+                    or matching_file.get("transfer_status") == "external_fallback"
+                ) and matching_file.get("stream_url"):
+                    remember_stream_file(surl, matching_file)
+                    try:
+                        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+                            r = await client.get(
+                                matching_file["stream_url"],
+                                headers={
+                                    "User-Agent": (
+                                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                        "Chrome/155.0.0.0 Safari/537.36"
+                                    ),
+                                    "Referer": "https://teradownloader.pro/",
+                                },
+                            )
+                            r.raise_for_status()
+                            return _rewrite_external_fallback_m3u8(request, r.text)
+                    except Exception as exc:
+                        logger.warning("[Manifest] External fallback stream fetch failed: %s", exc)
+                        return JSONResponse(
+                            {"status": "error", "message": "Fallback stream unavailable."},
+                            status_code=502,
+                        )
 
                 filename = matching_file.get("filename", "")
                 if not filename.lower().endswith(VIDEO_EXTS):
@@ -278,6 +320,33 @@ async def stream_manifest(request: Request):
         if not matching_file:
             return JSONResponse({"status": "error", "message": "File not found."}, status_code=404)
 
+        if (
+            matching_file.get("external_fallback")
+            or matching_file.get("transfer_status") == "external_fallback"
+        ) and matching_file.get("stream_url"):
+            remember_stream_file(surl, matching_file)
+            try:
+                async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+                    r = await client.get(
+                        matching_file["stream_url"],
+                        headers={
+                            "User-Agent": (
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                "Chrome/155.0.0.0 Safari/537.36"
+                            ),
+                            "Referer": "https://teradownloader.pro/",
+                        },
+                    )
+                    r.raise_for_status()
+                    return _rewrite_external_fallback_m3u8(request, r.text)
+            except Exception as exc:
+                logger.warning("[Manifest] External fallback sub-playlist fetch failed: %s", exc)
+                return JSONResponse(
+                    {"status": "error", "message": "Fallback stream unavailable."},
+                    status_code=502,
+                )
+
         remember_stream_file(surl, matching_file)
 
         # Never reuse a single cached stream_m3u8 for every quality rung —
@@ -342,6 +411,14 @@ async def stream_segment(request: Request):
             status_code=403,
         )
 
+    fmt = (request.query_params.get("fmt") or "").lower()
+    part = (request.query_params.get("part") or "").lower()
+    want_fmp4 = fmt in ("fmp4", "cmaf", "browser")
+
+    # Browser fMP4 remux needs the full progressive clip — ignore Range / redirects.
+    if want_fmp4:
+        return await _stream_segment_fmp4(request, url, part)
+
     if REDIRECT_SEGMENTS:
         return RedirectResponse(url=url, status_code=307)
 
@@ -386,6 +463,114 @@ async def stream_segment(request: Request):
         )
 
 
+async def _fetch_cdn_segment_bytes(cdn_url: str) -> bytes:
+    """Download a full Terabox segment body (for fMP4 remux)."""
+    from downloader import COOKIES_DICT
+
+    client = _get_active_client()
+    upstream = await client.get(
+        cdn_url,
+        headers={
+            "User-Agent": UA,
+            "Referer": "https://dm.1024terabox.com/",
+        },
+        cookies=COOKIES_DICT,
+        timeout=httpx.Timeout(45.0, connect=8.0),
+    )
+    if upstream.status_code >= 400 or not upstream.content:
+        raise RuntimeError(f"Upstream segment status={upstream.status_code}")
+    return upstream.content
+
+
+async def _stream_segment_fmp4(request: Request, cdn_url: str, part: str) -> Response:
+    """Fetch a clip once, remux to fMP4, return init or media part.
+
+    Init and media for the same CDN URL share one URL-keyed remux cache entry so
+    the browser's MAP+media pair does not double-download the clip.
+    """
+    from api.fmp4_remux import get_cached_parts, get_or_remux
+
+    if part not in ("init", "media", ""):
+        return JSONResponse(
+            {"status": "error", "message": "Invalid part (use init or media)."},
+            status_code=400,
+        )
+
+    cached = get_cached_parts(cdn_url)
+    try:
+        if cached:
+            parts, source = cached, "cache"
+        else:
+            parts, source = await get_or_remux(
+                cdn_url,
+                lambda: _fetch_cdn_segment_bytes(cdn_url),
+            )
+    except ValueError as exc:
+        # Unsupported payload (not MP4/TS) — 415 so clients can drop fmt=fmp4.
+        logger.warning("[fMP4] unsupported segment (%s): %s", type(exc).__name__, exc)
+        return JSONResponse(
+            {"status": "error", "message": f"fMP4 remux unsupported: {exc}"},
+            status_code=415,
+        )
+    except Exception as exc:
+        logger.warning("[fMP4] remux failed (%s): %s", type(exc).__name__, exc)
+        status = 502 if "Upstream" in str(exc) else 500
+        return JSONResponse(
+            {"status": "error", "message": f"fMP4 remux failed: {exc}"},
+            status_code=status,
+        )
+
+    body = parts.init if part == "init" else parts.media
+    remux_header = "fmp4-cache" if source == "cache" else f"fmp4-{source}"
+    return Response(
+        content=body,
+        media_type="video/mp4",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Cache-Control": "public, max-age=180, stale-while-revalidate=60",
+            "Content-Length": str(len(body)),
+            "X-TeraBridge-Remux": remux_header,
+            "X-TeraBridge-Part": part or "media",
+        },
+    )
+
+
+_PREFETCH_REMUX_LIMIT = int(os.environ.get("FMP4_PREFETCH_SEGMENTS", "3"))
+
+
+async def _prefetch_fmp4_segments(cdn_urls: list[str]) -> None:
+    """Background remux for the first N CDN clips so cold play hits cache."""
+    from api.fmp4_remux import get_cached_parts, get_or_remux
+
+    for url in cdn_urls[: max(0, _PREFETCH_REMUX_LIMIT)]:
+        if not url or get_cached_parts(url):
+            continue
+        try:
+            await get_or_remux(url, lambda u=url: _fetch_cdn_segment_bytes(u))
+        except Exception as exc:
+            logger.debug("[fMP4] prefetch skipped: %s", exc)
+
+
+def _schedule_fmp4_prefetch(raw_m3u8: str) -> None:
+    """Fire-and-forget remux of the first media URLs in an upstream playlist."""
+    urls: list[str] = []
+    for line in raw_m3u8.splitlines():
+        line = line.strip()
+        if line.startswith("http://") or line.startswith("https://"):
+            urls.append(line)
+        if len(urls) >= _PREFETCH_REMUX_LIMIT:
+            break
+    if not urls:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    loop.create_task(_prefetch_fmp4_segments(urls))
+
+
 # ─── Helpers ─────────────────────────────────────────────────────────
 
 # Lower number = preferred for cold start (small segments first).
@@ -427,6 +612,11 @@ def remember_stream_file(surl: str, file_info: dict | None, ttl: int | None = No
         "original_fs_id": file_info.get("original_fs_id") or file_info.get("fs_id"),
         "stream_ready": bool(file_info.get("stream_ready", True)),
     }
+    if file_info.get("external_fallback") or file_info.get("transfer_status") == "external_fallback":
+        meta["external_fallback"] = True
+        meta["transfer_status"] = "external_fallback"
+        if file_info.get("stream_url"):
+            meta["stream_url"] = file_info["stream_url"]
     key = _file_meta_key(surl, fs_id)
     ttl = int(ttl or MANIFEST_CACHE_TTL_SECONDS)
     _manifest_l1[key] = (time.time(), meta)
@@ -501,6 +691,11 @@ def _lookup_matching_file(
                 "stream_m3u8": picked.get("stream_m3u8"),
                 "error": picked.get("error"),
             }
+            if picked.get("external_fallback") or picked.get("transfer_status") == "external_fallback":
+                normalized["external_fallback"] = True
+                normalized["transfer_status"] = "external_fallback"
+                if picked.get("stream_url"):
+                    normalized["stream_url"] = picked["stream_url"]
             remember_stream_file(surl, normalized)
             return normalized, f"resolve_cache:{action}"
     return None, "miss"
@@ -561,6 +756,7 @@ async def _proxy_get_with_failover(
     *,
     timeout: float | None = None,
     max_attempts: int | None = None,
+    capped: bool = False,
 ) -> httpx.Response:
     """GET via proxy pool; rotate quickly on timeout/transport errors."""
     import downloader as dl
@@ -582,10 +778,11 @@ async def _proxy_get_with_failover(
             client = pctx.client if pctx and pctx.client else dl.get_session()
             proxy_url = pctx.proxy_url if pctx else None
             try:
-                sr = await asyncio.wait_for(
-                    client.get(url, timeout=attempt_timeout),
-                    timeout=attempt_timeout + 1.0,
-                )
+                if capped:
+                    fetch = dl.get_playlist_capped(client, url, timeout=attempt_timeout)
+                else:
+                    fetch = client.get(url, timeout=attempt_timeout)
+                sr = await asyncio.wait_for(fetch, timeout=attempt_timeout + 1.0)
                 if proxy_url:
                     proxy_manager.mark_success(proxy_url)
                 return sr
@@ -640,9 +837,28 @@ async def _probe_qualities(
             f"&bdstoken={dl.BDSTOKEN}&isplayer=1&check_blue=1&clienttype=1&resolution={qname}"
         )
         try:
-            sr = await _proxy_get_with_failover(url, timeout=probe_timeout, max_attempts=2)
+            sr = await _proxy_get_with_failover(url, timeout=probe_timeout, max_attempts=2, capped=True)
             if sr.status_code == 200 and "#EXTM3U" in sr.text:
-                return qname, {"fs_id": fs_ref}
+                first_url = _first_media_url(sr.text)
+                meta = {
+                    "fs_id": fs_ref,
+                    # Fingerprint the first CDN clip so duplicate encodes
+                    # (common: 720p == 1080p from hybcloud) collapse in the master.
+                    "fingerprint": _segment_fingerprint(sr.text),
+                }
+                ts_size = _cdn_url_ts_size(first_url)
+                if ts_size:
+                    meta["ts_size"] = ts_size
+                dur = _playlist_duration_seconds(sr.text)
+                if dur > 0:
+                    meta["duration"] = round(dur, 3)
+                # Measure real WxH from the first progressive clip — labels
+                # like "1080p" are often upscales or twins; RESOLUTION must
+                # match pixels the player will actually decode.
+                dims = await _probe_cdn_dimensions(first_url)
+                if dims:
+                    meta.update(dims)
+                return qname, meta
         except Exception as exc:
             logger.error("[Manifest] Quality %s probe failed: %s", qname, exc)
         return qname, None
@@ -689,6 +905,18 @@ async def _probe_qualities(
             has_fast = any(q in _FAST_START_QUALITIES for q in ready)
             if not has_fast and pending:
                 continue
+            # Brief grace window so parallel probes (incl. duplicate 1080) land
+            # before we build the master — needed for fingerprint dedupe.
+            if pending:
+                done2, pending = await asyncio.wait(pending, timeout=0.85)
+                for t in done2:
+                    try:
+                        qn, data = t.result()
+                    except Exception as exc:
+                        logger.error("[Manifest] Quality probe task crashed: %s", exc)
+                        continue
+                    if data:
+                        ready[qn] = data
             newly.sort(key=lambda item: _QUALITY_RANK.get(item[0], 99))
             logger.info(
                 "[Manifest] Early master with qualities=%s (background=%d)",
@@ -696,8 +924,9 @@ async def _probe_qualities(
                 len(pending),
             )
             snapshot = dict(ready)
+            background = dict(ready)
             if pending:
-                asyncio.create_task(_drain(pending, snapshot))
+                asyncio.create_task(_drain(pending, background))
             elif on_complete:
                 try:
                     on_complete(snapshot)
@@ -731,17 +960,32 @@ def _playlist_response_headers(*, max_age: int = 45) -> dict:
     }
 
 
-def _proxy_segment_url(request: Request, cdn_url: str) -> str:
+def _wants_browser_fmp4(request: Request) -> bool:
+    fmt = (request.query_params.get("fmt") or "").lower()
+    if fmt in ("fmp4", "cmaf", "browser"):
+        return True
+    player = (request.query_params.get("player") or "").lower()
+    return player in ("web", "browser", "hlsjs")
+
+
+def _proxy_segment_url(request: Request, cdn_url: str, *, part: str | None = None) -> str:
     """Rewrite a CDN media/init URL onto the CORS-safe segment proxy."""
     from api.config import REDIRECT_SEGMENTS
 
-    if REDIRECT_SEGMENTS:
-        # CDN edges usually omit CORS — browser HLS.js fails. Keep for non-browser.
+    browser_fmp4 = _wants_browser_fmp4(request)
+    # Browser MSE needs our remux proxy — never redirect raw CDN bytes.
+    if REDIRECT_SEGMENTS and not browser_fmp4:
         return cdn_url
     signed = make_signed_params(request, cdn_url, "", "", kind="segment")
+    path = "/api/stream/segment.mp4" if browser_fmp4 else "/api/stream/segment.ts"
+    extra = ""
+    if browser_fmp4:
+        extra = "&fmt=fmp4"
+        if part:
+            extra += f"&part={part}"
     return (
-        f"/api/stream/segment.ts"
-        f"?url={urllib.parse.quote(cdn_url, safe='')}&{signed}"
+        f"{path}"
+        f"?url={urllib.parse.quote(cdn_url, safe='')}&{signed}{extra}"
     )
 
 
@@ -779,12 +1023,125 @@ def _ensure_hls_version(m3u8_text: str, minimum: int = 7) -> str:
     return "\n".join(out)
 
 
+def _segment_fingerprint(m3u8_text: str) -> str | None:
+    """Stable id for a quality rung's underlying encode (etag / path hash)."""
+    url = _first_media_url(m3u8_text)
+    if not url:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        for key in ("etag", "pmk", "fid", "xcode"):
+            vals = qs.get(key)
+            if vals and vals[0]:
+                return f"{key}:{vals[0][:96]}"
+        leaf = parsed.path.rsplit("/", 1)[-1]
+        return f"path:{leaf[:96]}" if leaf else None
+    except Exception:
+        return None
+
+
 def _first_media_url(m3u8_text: str) -> str | None:
     for line in m3u8_text.splitlines():
         s = line.strip()
         if s.startswith("http://") or s.startswith("https://"):
             return s
     return None
+
+
+def _playlist_duration_seconds(m3u8_text: str) -> float:
+    total = 0.0
+    for m in re.findall(r"#EXTINF:([\d.]+)", m3u8_text or ""):
+        try:
+            total += float(m)
+        except ValueError:
+            continue
+    return total
+
+
+def _mp4_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Read width/height from the first ``tkhd`` box (16.16 fixed-point)."""
+    n = len(data or b"")
+    i = 0
+    while i + 8 <= n:
+        size = int.from_bytes(data[i : i + 4], "big")
+        typ = data[i + 4 : i + 8]
+        if size == 1 and i + 16 <= n:
+            size = int.from_bytes(data[i + 8 : i + 16], "big")
+            hdr = 16
+        else:
+            hdr = 8
+        if size < hdr:
+            break
+        if typ == b"tkhd":
+            body = data[i + hdr : i + size]
+            if len(body) < 84:
+                return None
+            ver = body[0]
+            if ver == 1:
+                if len(body) < 96:
+                    return None
+                w_raw = int.from_bytes(body[88:92], "big")
+                h_raw = int.from_bytes(body[92:96], "big")
+            else:
+                w_raw = int.from_bytes(body[76:80], "big")
+                h_raw = int.from_bytes(body[80:84], "big")
+            w, h = w_raw >> 16, h_raw >> 16
+            if 16 <= w <= 7680 and 16 <= h <= 4320:
+                return w, h
+            return None
+        if typ in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+            i += hdr
+            continue
+        if size == 0:
+            break
+        i += size
+    return None
+
+
+def _cdn_url_ts_size(cdn_url: str | None) -> int | None:
+    if not cdn_url:
+        return None
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(cdn_url).query)
+        raw = (qs.get("ts_size") or [None])[0]
+        return int(raw) if raw else None
+    except Exception:
+        return None
+
+
+async def _probe_cdn_dimensions(cdn_url: str | None) -> dict | None:
+    """Range-fetch the start of a progressive clip and parse real WxH."""
+    if not cdn_url:
+        return None
+    from downloader import COOKIES_DICT
+
+    client = _get_active_client()
+    try:
+        r = await client.get(
+            cdn_url,
+            headers={
+                "User-Agent": UA,
+                "Referer": "https://dm.1024terabox.com/",
+                "Range": "bytes=0-262143",
+            },
+            cookies=COOKIES_DICT,
+            timeout=httpx.Timeout(8.0, connect=3.0),
+        )
+        data = r.content or b""
+    except Exception as exc:
+        logger.warning("[Manifest] Dimension probe failed: %s", exc)
+        return None
+
+    wh = _mp4_dimensions(data)
+    if not wh:
+        return None
+    width, height = wh
+    out: dict = {"width": width, "height": height}
+    ts_size = _cdn_url_ts_size(cdn_url)
+    if ts_size and ts_size > 0:
+        out["ts_size"] = ts_size
+    return out
 
 
 def _bytes_look_like_fmp4(data: bytes) -> bool:
@@ -893,25 +1250,102 @@ async def _normalize_fmp4_playlist(m3u8_text: str) -> str:
 def _build_master_playlist(request: Request, surl: str, ready_qualities: dict, link: str = "") -> Response:
     playlist = ["#EXTM3U", "#EXT-X-VERSION:3"]
     # Low → high so HLS startLevel 0 / first variant is the cheapest cold start.
+    # RESOLUTION/NAME come from probed pixels when available — never invent a
+    # taller rung than the encode. Duplicate etags / identical heights collapse.
     quality_meta = [
-        ("360p",  "600000",  "640x360"),
-        ("480p",  "1200000", "854x480"),
-        ("720p",  "2500000", "1280x720"),
-        ("1080p", "4000000", "1920x1080"),
+        ("360p",  600000,  640, 360),
+        ("480p",  1200000, 854, 480),
+        ("720p",  2500000, 1280, 720),
+        ("1080p", 4000000, 1920, 1080),
     ]
     encoded_link = urllib.parse.quote(link) if link else ""
     link_param = f"&url={encoded_link}" if encoded_link else ""
-    for qname, bandwidth, res_str in quality_meta:
-        if qname in ready_qualities:
-            q_fs_id = ready_qualities[qname]["fs_id"]
-            signed = make_signed_params(request, surl, q_fs_id, "manifest", kind="manifest")
-            # Root-relative keeps the playlist compact; HLS resolves against API host.
-            stream_url = (
-                f"/api/stream/playlist.m3u8"
-                f"?surl={surl}&fs_id={q_fs_id}&quality={qname}{link_param}&{signed}"
+    fmt_param = "&fmt=fmp4" if _wants_browser_fmp4(request) else ""
+
+    # Walk low→high. Drop a rung when its encode fingerprint or measured
+    # pixel height already appeared (keep the first = cheaper cold-start for
+    # identical twins; for same height with different etags keep the one with
+    # larger ts_size by replacing).
+    keep_ordered: list[str] = []
+    seen_fp: set[str] = set()
+    height_index: dict[int, int] = {}  # height -> index in keep_ordered
+
+    for qname, _bw, _dw, _dh in quality_meta:
+        meta = ready_qualities.get(qname)
+        if not meta:
+            continue
+        fp = meta.get("fingerprint") or ""
+        if fp and fp in seen_fp:
+            logger.info(
+                "[Manifest] Duplicate encode drop %s (fingerprint=%s)",
+                qname,
+                fp[:48],
             )
-            playlist.append(f"#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={res_str}")
-            playlist.append(stream_url)
+            continue
+        h = int(meta.get("height") or 0)
+        if h > 0 and h in height_index:
+            prev_i = height_index[h]
+            prev_name = keep_ordered[prev_i]
+            prev_meta = ready_qualities.get(prev_name) or {}
+            prev_ts = int(prev_meta.get("ts_size") or 0)
+            cur_ts = int(meta.get("ts_size") or 0)
+            if cur_ts > prev_ts:
+                logger.info(
+                    "[Manifest] Same height %sp: replace %s with %s",
+                    h,
+                    prev_name,
+                    qname,
+                )
+                keep_ordered[prev_i] = qname
+                if fp:
+                    seen_fp.add(fp)
+            else:
+                logger.info(
+                    "[Manifest] Same height %sp: drop %s keep %s",
+                    h,
+                    qname,
+                    prev_name,
+                )
+            continue
+        if fp:
+            seen_fp.add(fp)
+        if h > 0:
+            height_index[h] = len(keep_ordered)
+        keep_ordered.append(qname)
+
+    keep_names = set(keep_ordered)
+
+    for qname, fallback_bw, fallback_w, fallback_h in quality_meta:
+        if qname not in keep_names:
+            continue
+        meta = ready_qualities[qname]
+        q_fs_id = meta["fs_id"]
+        width = int(meta.get("width") or fallback_w)
+        height = int(meta.get("height") or fallback_h)
+        if width <= 0 or height <= 0:
+            width, height = fallback_w, fallback_h
+        # Honest label = measured pixels (or Terabox rung name as last resort).
+        display_name = f"{height}p" if height > 0 else qname
+        ts_size = int(meta.get("ts_size") or 0)
+        duration = float(meta.get("duration") or 0.0)
+        if ts_size > 0 and duration > 1.0:
+            bandwidth = max(100_000, int(ts_size * 8 / duration))
+        elif ts_size > 0:
+            bandwidth = max(100_000, int(ts_size * 8 / 60))
+        else:
+            bandwidth = fallback_bw
+        signed = make_signed_params(request, surl, q_fs_id, "manifest", kind="manifest")
+        # Root-relative keeps the playlist compact; HLS resolves against API host.
+        # quality= keeps the upstream Terabox rung key (360p/480p/…) even when
+        # NAME/RESOLUTION are the measured pixels.
+        stream_url = (
+            f"/api/stream/playlist.m3u8"
+            f"?surl={surl}&fs_id={q_fs_id}&quality={qname}{link_param}&{signed}{fmt_param}"
+        )
+        playlist.append(
+            f'#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={width}x{height},NAME="{display_name}"'
+        )
+        playlist.append(stream_url)
     return Response(
         content="\n".join(playlist),
         media_type="application/x-mpegURL",
@@ -919,24 +1353,67 @@ def _build_master_playlist(request: Request, surl: str, ready_qualities: dict, l
     )
 
 
-def _rewrite_m3u8(request: Request, m3u8_text: str) -> Response:
-    """Proxy CDN URLs and mark each standalone MP4 chunk discontinuous.
+def _rewrite_external_fallback_m3u8(request: Request, m3u8_text: str) -> Response:
+    """Unwrap slow third-party *.workers.dev segment wrappers and proxy direct TeraBox CDN
+    segments through our own fast /api/stream/segment.ts endpoint."""
+    from api.middleware import _is_allowed_stream_host
 
-    Terabox hybcloud segments are independent unfragmented MP4 clips (ftyp…),
-    not contiguous MPEG-TS/CMAF. HLS players need #EXT-X-DISCONTINUITY before
-    each #EXTINF so the decoder resets timestamps — without that, playback
-    stutters / desyncs even though segments return 200.
+    rewritten: list[str] = []
+    for raw_line in m3u8_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("http://") or line.startswith("https://"):
+            target = line
+            parsed = urllib.parse.urlsplit(line)
+            if parsed.netloc.lower().endswith(".workers.dev"):
+                qs = urllib.parse.parse_qs(parsed.query)
+                unwrapped = (qs.get("url") or [""])[0]
+                if unwrapped.startswith("http://") or unwrapped.startswith("https://"):
+                    target = unwrapped
+            target_host = urllib.parse.urlsplit(target).hostname or ""
+            if target_host and _is_allowed_stream_host(target_host):
+                rewritten.append(_proxy_segment_url(request, target))
+            else:
+                rewritten.append(line)
+        else:
+            rewritten.append(line)
+
+    return Response(
+        content="\n".join(rewritten) + "\n",
+        media_type="application/vnd.apple.mpegurl",
+        headers={
+            "Cache-Control": "no-cache",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
+def _rewrite_m3u8(request: Request, m3u8_text: str) -> Response:
+    """Proxy CDN URLs for players.
+
+    Default (APK / ExoPlayer): keep standalone MP4 clips and inject
+    ``#EXT-X-DISCONTINUITY`` before each ``#EXTINF``.
+
+    Browser mode (``fmt=fmp4``): remux each clip to CMAF fMP4 and emit a
+    per-segment ``#EXT-X-MAP`` so hls.js can demux via MSE.
     """
+    browser_fmp4 = _wants_browser_fmp4(request)
+    if browser_fmp4:
+        # Remux first clips into URL cache while the player parses the playlist.
+        _schedule_fmp4_prefetch(m3u8_text)
     rewritten = []
     has_discontinuity = False
     saw_map = False
+    pending_extinf: str | None = None
+
     for line in m3u8_text.splitlines():
         line = line.strip()
         if not line:
             continue
 
-        # Drop tags invented by earlier FMP4_NORMALIZE cache entries — they fight
-        # the discontinuity model used by ExoPlayer / our demo APK.
+        # Drop INDEPENDENT-SEGMENTS — fights per-segment DISCONTINUITY (APK) and
+        # the browser fMP4 MAP+DISCONTINUITY model (hls.js freezes picture).
         if line.startswith("#EXT-X-INDEPENDENT-SEGMENTS"):
             continue
         if line.startswith("#EXT-X-VERSION:"):
@@ -944,6 +1421,9 @@ def _rewrite_m3u8(request: Request, m3u8_text: str) -> Response:
                 ver = int(line.split(":", 1)[1].strip())
             except ValueError:
                 ver = 0
+            if browser_fmp4:
+                rewritten.append(f"#EXT-X-VERSION:{max(ver, 7)}")
+                continue
             # Keep real upstream versions; strip our forced v7-only injects later
             # if MAP is absent (standalone MP4 path does not need HLS v7).
             if ver >= 7 and "#EXT-X-MAP:" not in m3u8_text:
@@ -956,7 +1436,8 @@ def _rewrite_m3u8(request: Request, m3u8_text: str) -> Response:
             def _rewrite_uri(match: re.Match) -> str:
                 uri = match.group(2)
                 if uri.startswith("http://") or uri.startswith("https://"):
-                    return f"{match.group(1)}{_proxy_segment_url(request, uri)}{match.group(3)}"
+                    part = "init" if browser_fmp4 else None
+                    return f"{match.group(1)}{_proxy_segment_url(request, uri, part=part)}{match.group(3)}"
                 return match.group(0)
 
             line = _URI_ATTR_RE.sub(_rewrite_uri, line)
@@ -969,18 +1450,52 @@ def _rewrite_m3u8(request: Request, m3u8_text: str) -> Response:
             has_discontinuity = True
             rewritten.append(line)
         elif line.startswith("#EXTINF:"):
-            if not has_discontinuity:
-                rewritten.append("#EXT-X-DISCONTINUITY")
-            has_discontinuity = False
-            rewritten.append(line)
+            if browser_fmp4:
+                # Hold EXTINF until we see the media URL so MAP can precede it.
+                pending_extinf = line
+            else:
+                if not has_discontinuity:
+                    rewritten.append("#EXT-X-DISCONTINUITY")
+                has_discontinuity = False
+                rewritten.append(line)
         elif line.startswith("http://") or line.startswith("https://"):
-            has_discontinuity = False
-            rewritten.append(_proxy_segment_url(request, line))
+            if browser_fmp4:
+                if not has_discontinuity:
+                    rewritten.append("#EXT-X-DISCONTINUITY")
+                has_discontinuity = False
+                # Per-segment init — each hybcloud clip has its own moov.
+                rewritten.append(
+                    f'#EXT-X-MAP:URI="{_proxy_segment_url(request, line, part="init")}"'
+                )
+                saw_map = True
+                if pending_extinf:
+                    rewritten.append(pending_extinf)
+                    pending_extinf = None
+                rewritten.append(_proxy_segment_url(request, line, part="media"))
+            else:
+                has_discontinuity = False
+                rewritten.append(_proxy_segment_url(request, line))
         else:
+            if pending_extinf and not line.startswith("#"):
+                # Flush unexpected content after a held EXTINF.
+                if not has_discontinuity:
+                    rewritten.append("#EXT-X-DISCONTINUITY")
+                rewritten.append(pending_extinf)
+                pending_extinf = None
+                has_discontinuity = False
             rewritten.append(line)
 
     body = "\n".join(rewritten)
-    if saw_map:
+    if browser_fmp4:
+        body = _ensure_hls_version(body, 7)
+        # Do NOT inject EXT-X-INDEPENDENT-SEGMENTS here. Each hybcloud clip is a
+        # discontinuity + its own MAP; INDEPENDENT-SEGMENTS fights that model and
+        # is a common cause of "scrubber runs, picture frozen" in hls.js/MSE.
+        body = "\n".join(
+            ln for ln in body.splitlines()
+            if not ln.startswith("#EXT-X-INDEPENDENT-SEGMENTS")
+        )
+    elif saw_map:
         body = _ensure_hls_version(body, 7)
 
     return Response(
@@ -1002,7 +1517,7 @@ async def _fetch_raw_quality_m3u8(matching_file: dict, quality: str, qtype: str)
         f"&bdstoken={dl.BDSTOKEN}&isplayer=1&check_blue=1&clienttype=1&resolution={quality}"
     )
     try:
-        sr = await _proxy_get_with_failover(url)
+        sr = await _proxy_get_with_failover(url, capped=True)
     except Exception as exc:
         logger.warning("[Stream] Quality playlist fetch failed (%s): %s", quality, exc)
         return None

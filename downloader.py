@@ -654,6 +654,37 @@ def show(label, r):
         print(f"  {r.text[:400]}")
         return {}
 
+# Largest HLS playlist we will read in full. Real TeraBox playlists are ~10-400 KB.
+PLAYLIST_MAX_BYTES = 4 * 1024 * 1024
+
+
+async def get_playlist_capped(client, url: str, *, timeout: float) -> httpx.Response:
+    """GET a TeraBox /api/streaming URL without downloading non-playlist bodies.
+
+    The endpoint normally returns a small HLS playlist. For some files it can answer
+    with a large binary body or a long error page; reading that fully through a paid
+    proxy burns bandwidth for nothing. Read the first chunk, stop at once if it is not
+    an #EXTM3U playlist, and never read more than PLAYLIST_MAX_BYTES.
+    """
+    head_limit = 16384
+    buf = bytearray()
+    async with client.stream("GET", url, timeout=timeout) as r:
+        status = r.status_code
+        # Body is already decoded by aiter_bytes; drop encoding/length headers so
+        # httpx does not try to decode the rebuilt body again.
+        headers = {
+            k: v for k, v in r.headers.items()
+            if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")
+        }
+        async for chunk in r.aiter_bytes(8192):
+            buf.extend(chunk)
+            if len(buf) >= head_limit and b"#EXTM3U" not in buf[:head_limit]:
+                break
+            if len(buf) >= PLAYLIST_MAX_BYTES:
+                break
+    return httpx.Response(status_code=status, headers=headers, content=bytes(buf))
+
+
 async def _process_single_file_metadata(item, share_id, uk, share_session, existing_files, action, wait_for_transcoding, bdstoken_val, quality=None):
     """
     Processes a single file from the shared link (transfer + streaming checks).
@@ -794,7 +825,7 @@ async def _process_single_file_metadata(item, share_id, uk, share_session, exist
                 f"&bdstoken={bdstoken_val}&isplayer=1&check_blue=1&clienttype=1&resolution={res_val}"
             )
             try:
-                sr = await get_session().get(url, timeout=20.0)
+                sr = await get_playlist_capped(get_session(), url, timeout=20.0)
                 if sr.status_code == 200 and "#EXTM3U" in sr.text:
                     return True, 0, sr.text
                 err_code = None
@@ -1451,13 +1482,9 @@ async def multi_connection_stream_generator(
                 ready_chunks[c_idx] = None
                 ready_events[c_idx].set()
 
+    # Chunks go straight from the VPS. Routing them through the outbound proxy
+    # billed every 2 MB chunk to the Webshare plan (one fixed proxy, full file size).
     proxy_to_use = None
-    try:
-        from api.config import PROXY_DOWNLOADS
-        if PROXY_DOWNLOADS:
-            proxy_to_use = get_outbound_proxy()
-    except Exception:
-        pass
 
     async with httpx.AsyncClient(
         cookies=cookies,
